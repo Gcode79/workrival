@@ -27,7 +27,7 @@ import { sdk } from "./sdk";
 import { privateNoStore, trpcRequestSecurity } from "./csrf";
 import { registerOAuthRoutes } from "./oauth";
 import { serveStatic } from "./vite";
-import { TRPC_MEDIA_BODY_LIMIT, TRPC_NORMAL_BODY_LIMIT, TRPC_RESUME_BODY_LIMIT, trpcBodyLimits } from "./bodyLimits";
+import { TRPC_MEDIA_BODY_LIMIT, TRPC_NORMAL_BODY_LIMIT, TRPC_RESUME_BODY_LIMIT, createTrpcBodyLimits } from "./bodyLimits";
 
 let server: Server;
 let base: string;
@@ -63,11 +63,13 @@ beforeAll(async () => {
   token = await sdk.createSessionToken("user-7", { name: "Test" });
   const app = express();
   app.use("/api/trpc", trpcRequestSecurity(new Set()));
-  app.use("/api/trpc", trpcBodyLimits);
+  app.use("/api/trpc", createTrpcBodyLimits(true)); // Exercise parser behavior when private media is available.
+  app.use("/api/disabled-trpc", createTrpcBodyLimits());
   app.use("/api/oauth/callback", privateNoStore);
   app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
   registerOAuthRoutes(app);
   app.use("/api/trpc", createExpressMiddleware({ router: appRouter, createContext }));
+  app.use("/api/disabled-trpc", createExpressMiddleware({ router: appRouter, createContext }));
   serveStatic(app);
   server = createServer(app).listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -82,6 +84,15 @@ afterAll(async () => {
 beforeEach(() => { state.revoked = false; state.deleteCalls = 0; state.upserts = 0; });
 
 describe("bounded tRPC body parsing over HTTP", () => {
+  it.each(["network.clips.upload", "network.projects.publish"])("fails closed on %s before reading a body when private storage is unavailable", async path => {
+    const auth = vi.spyOn(sdk, "authenticateRequest");
+    const response = await responseBeforeBody(`/api/disabled-trpc/${path}?batch=1`, { ...bearer(), "Transfer-Encoding": "chunked" });
+    expect(response.status).toBe(503);
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    expect(auth).not.toHaveBeenCalled();
+    auth.mockRestore();
+  });
+
   it.each(["network.clips.upload?batch=1", "network.profile.uploadResume"]) ("rejects anonymous %s before a large body arrives or parses", async path => {
     const response = await responseBeforeBody(`/api/trpc/${path}`, { ...json, "Content-Length": String(TRPC_MEDIA_BODY_LIMIT) });
     expect(response.status).toBe(401);

@@ -219,9 +219,9 @@ describe("composer account binding", () => {
     composer.invalidate.mockReset().mockResolvedValue(undefined);
     const auth = { isAuthenticated: true, loading: false, userId: 7, onRetry: () => {}, onSignIn: () => {} };
     const html = renderToStaticMarkup(React.createElement(Composer, { auth, onBack: () => {}, navigate: () => {} }));
-    expect(html).toContain("full original uploaded video and audio through storage links");
-    expect(html).toContain("footage and audio trimmed out of the story");
-    expect(html).toContain("Hiding a story does not delete the originals");
+    expect(html).toContain("Video publishing is paused.");
+    expect(html).toContain("disabled new video uploads and story publishing");
+    expect(html).toContain("storage can expose original videos");
     const submit = composer.submit!;
     auth.userId = 8; // Simulate a new session after the draft was created.
     await submit({ title: "Test", description: "Test", profession: "Test", workType: "practice", rightsAttested: true, authenticityAttested: true, clips: [{ file: { name: "test.mp4", type: "video/mp4", size: 1 }, start: 0, end: 1, stage: "before", caption: "" }] });

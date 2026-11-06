@@ -40,7 +40,9 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   // Never remove a directory in which a regression might have created logs.
   if (fixtureRoot && !fs.existsSync(path.join(fixtureRoot, ".manus-logs"))) {
-    await fs.promises.rm(fixtureRoot, { recursive: true, force: true });
+    // Vite may finish deleting an optimizer temp file just after server.close().
+    // Retry only this known transient filesystem race; keep the privacy guard.
+    await fs.promises.rm(fixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   fixtureRoot = "";
 });

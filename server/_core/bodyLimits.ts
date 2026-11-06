@@ -1,6 +1,7 @@
 import express, { type Request, type RequestHandler, type Response } from "express";
 import { TRPC_ERROR_CODES_BY_KEY, type TRPC_ERROR_CODE_KEY } from "@trpc/server/rpc";
 import { sdk } from "./sdk";
+import { PRIVATE_MEDIA_STORAGE_IMPLEMENTED } from "@shared/uploadPaths";
 
 // Keep these in sync with networkRouter's decoded file limits. The allowance
 // covers the superjson envelope and a filename.
@@ -66,7 +67,8 @@ function validUploadBatch(body: unknown): boolean {
  * limits/timeouts and, where needed, shared rate/concurrency controls; neither
  * this middleware nor per-process limits alone provide full abuse protection.
  */
-export const trpcBodyLimits: RequestHandler = (req, res, next) => {
+export function createTrpcBodyLimits(privateMediaReady = PRIVATE_MEDIA_STORAGE_IMPLEMENTED): RequestHandler {
+  return (req, res, next) => {
   if (req.method !== "POST") return next();
 
   let route: ReturnType<typeof getRoute>;
@@ -78,6 +80,11 @@ export const trpcBodyLimits: RequestHandler = (req, res, next) => {
     return;
   }
   const indexes = route.paths.flatMap((path, index) => largeProcedures.has(path) ? [index] : []);
+  if (!privateMediaReady && route.paths.some(path => path === "network.clips.upload" || path === "network.projects.publish")) {
+    res.setHeader("Connection", "close");
+    failure(res, 503, "SERVICE_UNAVAILABLE", "Video publishing is paused until private media storage is ready");
+    return;
+  }
   if (indexes.length && route.paths.length !== 1) {
     res.setHeader("Connection", "close");
     failure(res, 400, "BAD_REQUEST", "Uploads must be sent in a separate request");
@@ -111,4 +118,7 @@ export const trpcBodyLimits: RequestHandler = (req, res, next) => {
     res.setHeader("Connection", "close");
     failure(res, 401, "UNAUTHORIZED", "Authentication required");
   });
-};
+  };
+}
+
+export const trpcBodyLimits = createTrpcBodyLimits();

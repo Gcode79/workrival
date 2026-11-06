@@ -1,17 +1,17 @@
 # WorkRival
 
-WorkRival is an early, mobile-first professional network for people who work with their hands. Members can show before, process and after videos, join optional challenges, and keep an optional résumé. The WR mark and WorkRival name are current design choices; no domain is connected or purchased.
+WorkRival is an early, mobile-first professional network for people who work with their hands. Members can browse the interface, join optional challenges, and keep an optional résumé. Video posting is temporarily disabled for safety. The WR mark and WorkRival name are current design choices; no domain is connected or purchased.
 
 ## Current prototype
 
-- Public work stories and profession-specific community challenges, with optional voting and shareable links.
+- Profession-specific community challenges, with optional voting and shareable links. Video uploads and story publication are disabled until private, deletable media storage is in place.
 - Signed-in profiles, an optional open-to-work setting and an owner-only PDF résumé (up to 2 MB).
-- An editor that arranges and trims original videos without filters or retouching. The complete uploaded originals, including trimmed-out video and audio, may remain accessible through storage links; hiding does not delete them. Local export re-encodes the video; captions are not burned into the exported file, trims are approximate, and audio or format support depends on the device. Review every export before sharing. Editing cannot prove that footage recorded or edited elsewhere is authentic.
-- Uploads are capped at 20 MiB per clip, 40 MiB per account, and 100 MiB across the prototype; failed or incomplete uploads may continue to consume the cap. These limits do not guarantee free operation.
+- The editor is intentionally unavailable for network posting. The previous storage path can expose original video URLs and cannot delete those files. Do not re-enable posting by changing a flag alone. A future editor must keep source access private, support deletion and avoid visually altering results.
+- If video posting is enabled after secure storage is implemented, the current caps are 20 MiB per clip, 40 MiB per account, and 100 MiB across the prototype; failed or incomplete uploads may continue to consume the cap. These limits do not guarantee free operation.
 - Device-native sharing and copy-link fallback. Instagram, Facebook, TikTok and YouTube social sign-in, account video import and direct API publishing are **not connected**. A share sheet is not the same as a platform integration.
 - Public-page search foundations and social metadata. A public domain is needed before setting `PUBLIC_SITE_URL` to the site's actual HTTPS origin; the app does not infer that origin from request headers.
 
-This is a prototype, not a production-ready hiring or video platform. Project reports can be reviewed and hidden by an admin, but profiles and challenges lack equivalent moderation. Employer search/contact, résumé sharing, permanent media deletion, billing, platform approvals, production security review, and real-device end-to-end testing remain open. Uploading may consume storage and bandwidth; limits do not guarantee free operating costs. See `QUALITY.md` for tested behavior and launch blockers.
+This is a prototype, not a production-ready hiring or video platform. Video uploads and story publication are deliberately blocked until private media storage and deletion controls are implemented. Project reports can be reviewed and hidden by an admin, but profiles and challenges lack equivalent moderation. Employer search/contact, résumé sharing, billing, platform approvals, production security review, and real-device end-to-end testing remain open. Hosting and database use may incur costs. See `QUALITY.md` for tested behavior and launch blockers.
 
 ## Development
 
