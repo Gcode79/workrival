@@ -30,6 +30,39 @@ function toBase64(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+
+// A composer is one in-memory draft. Once a publish has been attempted, an
+// error may mean the response, not the commit, was lost. Never silently rotate
+// the key or send edited content under it; let the member restore the draft.
+export function createDraftPublishGuard(random: Pick<Crypto, "getRandomValues"> | undefined = globalThis.crypto) {
+  let key: string | undefined;
+  let attempted: { signature: string; files: File[] } | undefined;
+  function snapshot(draft: StoryDraft) {
+    return {
+      signature: JSON.stringify([draft.title.trim(), draft.description.trim(), draft.profession.trim(), draft.workType,
+        draft.clips.map(clip => [clip.stage, clip.start, clip.end, clip.caption.trim()]), draft.rightsAttested, draft.authenticityAttested]),
+      files: draft.clips.map(clip => clip.file),
+    };
+  }
+  function prepare(draft: StoryDraft): string {
+    const next = snapshot(draft);
+    if (attempted && (attempted.signature !== next.signature || attempted.files.length !== next.files.length || attempted.files.some((file, i) => file !== next.files[i]))) {
+      throw new Error("The previous publish may have succeeded. Restore the exact draft to retry, or check your stories before starting a new one.");
+    }
+    if (!key) {
+      try {
+        if (typeof random?.getRandomValues !== "function") throw new Error("Secure randomness unavailable");
+        const bytes = new Uint8Array(16);
+        random.getRandomValues(bytes);
+        key = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+      } catch {
+        throw new Error("Secure randomness is unavailable. Publishing is disabled; use a supported secure browser and try again.");
+      }
+    }
+    return key;
+  }
+  return { prepare, markPublishStarted: (draft: StoryDraft) => { attempted = snapshot(draft); }, hasStarted: () => Boolean(attempted) };
+}
 function Field({ label, children }: { label: string; children: React.ReactNode }) { return <label className="network-field"><span>{label}</span>{children}</label>; }
 function More({ hasMore, loading, onClick }: { hasMore?: boolean; loading: boolean; onClick: () => void }) {
   return hasMore ? <button className="button-outline more-button" type="button" disabled={loading} onClick={onClick}>{loading ? "Loading…" : "Load more"}</button> : null;
@@ -40,6 +73,7 @@ export function Composer({ auth, challenge, onBack, navigate }: { auth: NetworkA
   const upload = trpc.network.clips.upload.useMutation();
   const publish = trpc.network.projects.publish.useMutation();
   const cache = useRef(new Map<File, string>());
+  const publishGuard = useRef<ReturnType<typeof createDraftPublishGuard> | null>(null);
   // Keep the originating account even if the session changes during a draft.
   const originatingUserId = useRef(auth.userId).current;
   const [published, setPublished] = useState<{ id: number; draft: StoryDraft } | null>(null);
@@ -52,7 +86,10 @@ export function Composer({ auth, challenge, onBack, navigate }: { auth: NetworkA
     if (typeof originatingUserId !== "number" || !Number.isSafeInteger(originatingUserId) || originatingUserId <= 0) throw new Error("Your original account could not be confirmed. Reopen the composer and try again.");
     if (!draft.rightsAttested) throw new Error("Confirm permission and truthful representation before uploading.");
     if (!draft.authenticityAttested) throw new Error("Confirm the separate footage attestation before uploading.");
+    const guard = publishGuard.current ??= createDraftPublishGuard();
+    const idempotencyKey = guard.prepare(draft);
     const clips: { stage: "before" | "process" | "after"; storageKey: string; start: number; end: number; caption: string }[] = [];
+    let result: { id: number; hidden?: true };
     try {
       for (const clip of draft.clips) {
         const mime = clip.file.type;
@@ -66,13 +103,17 @@ export function Composer({ auth, challenge, onBack, navigate }: { auth: NetworkA
         }
         clips.push({ stage: clip.stage, storageKey: key, start: clip.start, end: clip.end, caption: clip.caption });
       }
-      const result = await publish.mutateAsync({ expectedUserId: originatingUserId, title: draft.title, description: draft.description, profession: draft.profession, workType: draft.workType, clips, challengeId: challenge?.id ?? null, rightsConsent: true, truthfulWork: true, authenticityAttestation: draft.authenticityAttested });
-      setPublished({ id: result.id, draft });
-      void utils.network.projects.list.invalidate();
-      if (challenge) void utils.network.challenges.entries.invalidate({ challengeId: challenge.id });
+      guard.markPublishStarted(draft);
+      result = await publish.mutateAsync({ expectedUserId: originatingUserId, idempotencyKey, title: draft.title, description: draft.description, profession: draft.profession, workType: draft.workType, clips, challengeId: challenge?.id ?? null, rightsConsent: true, truthfulWork: true, authenticityAttestation: draft.authenticityAttested });
+      if (!Number.isSafeInteger(result?.id) || result.id <= 0) throw new Error("Publication could not be confirmed.");
     } catch (error) {
-      throw new Error(`${message(error)} If an upload already completed, its original may remain in storage even if publishing fails.`);
+      const retry = guard.hasStarted() ? " The publish may have succeeded. Retry the unchanged draft here or check your stories before leaving; leaving discards this draft's retry key." : " An upload response may have been lost; its reserved capacity and original may remain even if you retry.";
+      throw new Error(`${message(error)}${retry}`);
     }
+    if (result.hidden) throw new Error(`Story ${result.id} was previously published and is now hidden. It has not been republished. Start a new story only if you intend to publish again.`);
+    setPublished({ id: result.id, draft });
+    void utils.network.projects.list.invalidate();
+    if (challenge) void utils.network.challenges.entries.invalidate({ challengeId: challenge.id });
   }
   async function doExport() {
     if (!published) return;

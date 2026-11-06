@@ -86,9 +86,13 @@ export const projects = mysqlTable("network_projects", {
   truthfulAttestedAt: timestamp("truthfulAttestedAt").notNull(),
   // Null for projects created before the separate authenticity pledge existed.
   authenticityAttestedAt: timestamp("authenticityAttestedAt"),
+  // Nullable for legacy projects. New publish requests store a random client key
+  // and the SHA-256 digest of the canonical, validated request atomically.
+  publishKey: char("publishKey", { length: 32 }),
+  publishFingerprint: char("publishFingerprint", { length: 64 }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-}, table => [index("network_project_feed_idx").on(table.visibility, table.id), index("network_project_challenge_idx").on(table.challengeId, table.visibility), index("network_project_user_idx").on(table.userId)]);
+}, table => [index("network_project_feed_idx").on(table.visibility, table.id), index("network_project_challenge_idx").on(table.challengeId, table.visibility), index("network_project_user_idx").on(table.userId), uniqueIndex("network_project_user_publish_key_uq").on(table.userId, table.publishKey)]);
 
 export const projectClips = mysqlTable("network_project_clips", {
   id: int("id").autoincrement().primaryKey(),

@@ -1,7 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import type { AnyMySqlColumn, MySqlTable } from "drizzle-orm/mysql-core";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { challenges, challengeVotes, profiles, projectClips, projects, reports, resumes, uploadBudgetLock, uploads } from "../drizzle/schema";
 import { getDb } from "./db";
@@ -201,6 +201,7 @@ const clipInput = z.object({
 }).strict().refine(clip => clip.end > clip.start, { message: "Clip end must be after start", path: ["end"] });
 const publishInput = z.object({
   expectedUserId: id,
+  idempotencyKey: z.string().regex(/^[0-9a-f]{32}$/),
   title: z.string().trim().min(1).max(160),
   description: z.string().trim().min(1).max(3000),
   profession: z.string().trim().min(1).max(100),
@@ -211,6 +212,16 @@ const publishInput = z.object({
   truthfulWork: z.literal(true),
   authenticityAttestation: z.literal(true),
 }).strict();
+
+// Versioned, explicit field order, after Zod normalization. Clip order is
+// significant; omitted challengeId and null have identical stored semantics.
+function publishFingerprint(input: z.infer<typeof publishInput>): string {
+  const canonical = [1, input.expectedUserId, input.title, input.description,
+    input.profession, input.workType, input.challengeId ?? null,
+    input.clips.map(clip => [clip.stage, clip.storageKey, clip.start, clip.end, clip.caption]),
+    input.rightsConsent, input.truthfulWork, input.authenticityAttestation];
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
+}
 const listInput = z.object({
   limit: z.number().int().min(1).max(50).default(20),
   cursor: id.optional(),
@@ -330,15 +341,29 @@ export const networkRouter = router({
   }),
   projects: router({
     publish: protectedProcedure.input(publishInput).mutation(async ({ ctx, input }) => {
+      privateResponse(ctx.res);
       if (input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: "Account changed; start again with the current account" });
-      if (input.challengeId != null) await requireChallenge(input.challengeId);
       const db = await requireDb();
       const keys = [...new Set(input.clips.map(clip => clip.storageKey))];
       if (keys.some(key => !key.startsWith(`uploads/${ctx.user.id}/`) || key.includes(".."))) throw new TRPCError({ code: "FORBIDDEN", message: "A clip is not an owned upload" });
-      const owned = await db.select({ key: uploads.storageKey }).from(uploads).where(and(eq(uploads.userId, ctx.user.id), inArray(uploads.storageKey, keys), eq(uploads.status, "completed"), inArray(uploads.mimeType, mediaTypes)));
-      if (owned.length !== keys.length) throw new TRPCError({ code: "FORBIDDEN", message: "A clip is not a completed owned video upload" });
-      const now = new Date();
-      const projectId = await quotaTransaction(db, async tx => {
+      const fingerprint = publishFingerprint(input);
+      return quotaTransaction(db, async tx => {
+        // A current read also synchronizes with hide operations on this row.
+        // The global quota lock is acquired first, before any consistent read.
+        const [previous] = await tx.select({ id: projects.id, fingerprint: projects.publishFingerprint, visibility: projects.visibility })
+          .from(projects).where(and(eq(projects.userId, ctx.user.id), eq(projects.publishKey, input.idempotencyKey))).limit(1).for("update");
+        if (previous) {
+          if (previous.fingerprint !== fingerprint) throw new TRPCError({ code: "CONFLICT", message: "This publish key was already used for different story content. Restore the original draft to retry; check your stories before starting a new one." });
+          if (!Number.isSafeInteger(previous.id) || previous.id <= 0 || (previous.visibility !== "public" && previous.visibility !== "hidden")) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Previous publication could not be confirmed" });
+          // Never republish or claim that a hidden story is live.
+          return previous.visibility === "hidden" ? { id: previous.id, hidden: true as const } : { id: previous.id };
+        }
+        if (input.challengeId != null) {
+          const [challenge] = await tx.select({ id: challenges.id }).from(challenges).where(and(eq(challenges.id, input.challengeId), eq(challenges.visibility, "public"))).limit(1);
+          if (!challenge) throw new TRPCError({ code: "NOT_FOUND", message: "Challenge not found" });
+        }
+        const owned = await tx.select({ key: uploads.storageKey }).from(uploads).where(and(eq(uploads.userId, ctx.user.id), inArray(uploads.storageKey, keys), eq(uploads.status, "completed"), inArray(uploads.mimeType, mediaTypes)));
+        if (owned.length !== keys.length) throw new TRPCError({ code: "FORBIDDEN", message: "A clip is not a completed owned video upload" });
         if (input.challengeId != null) {
           // All publish writers must take the singleton lock before this read.
           // Hidden entries do not block re-entry, but still count toward quotas.
@@ -360,12 +385,13 @@ export const networkRouter = router({
           .from(projectClips).where(inArray(projectClips.storageKey, keys)).groupBy(projectClips.storageKey);
         if (uses.some(row => !Number.isSafeInteger(row.count) || row.count < 0)) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Capacity checks unavailable" });
         if (uses.some(row => row.count >= PROJECTS_PER_UPLOAD)) throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "An upload has reached its project reuse capacity" });
-        const [result] = await tx.insert(projects).values({ userId: ctx.user.id, title: input.title, description: input.description, profession: input.profession, workType: input.workType, challengeId: input.challengeId ?? null, rightsAttestedAt: now, truthfulAttestedAt: now, authenticityAttestedAt: now });
+        const now = new Date();
+        const [result] = await tx.insert(projects).values({ userId: ctx.user.id, title: input.title, description: input.description, profession: input.profession, workType: input.workType, challengeId: input.challengeId ?? null, rightsAttestedAt: now, truthfulAttestedAt: now, authenticityAttestedAt: now, publishKey: input.idempotencyKey, publishFingerprint: fingerprint });
         const newId = result.insertId;
+        if (!Number.isSafeInteger(newId) || newId <= 0) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Publication could not be confirmed" });
         await tx.insert(projectClips).values(input.clips.map((clip, position) => ({ ...clip, projectId: newId, position })));
-        return newId;
+        return { id: newId };
       });
-      return { id: projectId };
     }),
     list: publicProcedure.input(listInput).query(async ({ input }) => {
       if (input.challengeId) await requireChallenge(input.challengeId);

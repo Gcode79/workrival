@@ -17,7 +17,7 @@
  * This is deliberately NOT part of the default project test command.
  */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -71,7 +71,7 @@ async function migrationSnapshot() {
   const names = (await readdir(dir)).filter(name => /^\d{4}_.+\.sql$/.test(name)).sort();
   const expected = parsed.entries.map(e => `${e.tag}.sql`);
   assert.deepEqual(names, expected, "Migration files and journal must agree");
-  check(["0000", "0001", "0002", "0003"].every((prefix, i) => names[i]?.startsWith(prefix + "_")), "migrations 0000–0003 are present in journal order");
+  check(["0000", "0001", "0002", "0003", "0004", "0005"].every((prefix, i) => names[i]?.startsWith(prefix + "_")), "migrations 0000–0005 are present in journal order");
   const contents = await Promise.all(names.map(name => readFile(join(dir, name), "utf8")));
   const digest = createHash("sha256").update(journal + contents.join("\n")).digest("hex");
   return { names, contents, digest };
@@ -167,12 +167,16 @@ async function main() {
   const au = await A.clips.upload(upload(alice.id)), bu = await B.clips.upload(upload(bob.id));
   check(storage.calls === 2, "only mocked storagePut called for synthetic uploads");
   const clip = (key: string) => [{ stage: "before" as const, storageKey: key, start: 0, end: 1, caption: "" }];
-  const draft = (who: number, key: string, title: string, challengeId?: number) => ({ expectedUserId: who, title, description: "Synthetic project", profession: "Carpentry", workType: "practice" as const, clips: clip(key), challengeId, rightsConsent: true as const, truthfulWork: true as const, authenticityAttestation: true as const });
+  const draft = (who: number, key: string, title: string, challengeId?: number) => ({ expectedUserId: who, idempotencyKey: randomBytes(16).toString("hex"), title, description: "Synthetic project", profession: "Carpentry", workType: "practice" as const, clips: clip(key), challengeId, rightsConsent: true as const, truthfulWork: true as const, authenticityAttestation: true as const });
   const mainChallenge = await A.challenges.create({ title: "Synthetic challenge", profession: "Carpentry", description: "Test" });
   const withoutAttestation: any = draft(alice.id, au.key, "Missing attestation", mainChallenge.id); delete withoutAttestation.authenticityAttestation;
   await rejection(() => A.projects.publish(withoutAttestation), "BAD_REQUEST", "missing creator authenticity attestation rejected");
   await rejection(() => B.projects.publish(draft(bob.id, au.key, "Foreign upload", mainChallenge.id)), "FORBIDDEN", "publishing another member's upload rejected");
-  const ap = await A.projects.publish(draft(alice.id, au.key, "Alice challenge", mainChallenge.id));
+  const apDraft = draft(alice.id, au.key, "Alice challenge", mainChallenge.id);
+  const [ap, apRetry] = await Promise.all([A.projects.publish(apDraft), A.projects.publish(apDraft)]);
+  const [replayRows] = await connection.execute<any[]>("SELECT COUNT(*) AS n FROM network_projects WHERE userId = ? AND publishKey = ?", [alice.id, apDraft.idempotencyKey]);
+  check(ap.id === apRetry.id && Number(replayRows[0].n) === 1, "concurrent identical publishes return one persisted project");
+  await rejection(() => A.projects.publish({ ...apDraft, title: "Changed" }), "CONFLICT", "same key and changed content rejected");
   const standalone = await A.projects.publish(draft(alice.id, au.key, "Alice standalone"));
   const bp = await B.projects.publish(draft(bob.id, bu.key, "Bob challenge", mainChallenge.id));
   const [att] = await connection.execute<any[]>("SELECT rightsAttestedAt, truthfulAttestedAt, authenticityAttestedAt FROM network_projects WHERE id = ?", [ap.id]);
@@ -235,6 +239,8 @@ async function main() {
   await rejection(() => ADM.hideReportedProject({ reportId: 2147483647 }), "NOT_FOUND", "admin cannot hide unreported project");
   const hidden = await ADM.hideReportedProject({ reportId: report.id });
   check(hidden.success && hidden.originalFilesDeleted === false, "admin hides reported project without claiming media deletion");
+  const hiddenRetry = await A.projects.publish(apDraft);
+  check(hiddenRetry.id === ap.id && hiddenRetry.hidden === true, "retry of hidden publication returns its id and hidden status without republishing");
   await rejection(() => N.projects.get({ id: ap.id }), "NOT_FOUND", "admin-hidden story absent from public project endpoint");
   const afterHide = await DA.overview();
   console.log(`OBSERVED Alice dashboard after hide ${JSON.stringify(afterHide)}`);
