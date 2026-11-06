@@ -1,0 +1,1 @@
+{"routes":[{"path":"/","title":"WorkRival"},{"path":"/project/:id","title":"Work story"},{"path":"/challenge/:id","title":"Community challenge"}]}

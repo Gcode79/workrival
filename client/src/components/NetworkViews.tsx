@@ -1,0 +1,219 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ArrowLeft, ArrowRight, FileText, Flag, Trophy } from "lucide-react";
+import { trpc } from "@/lib/trpc";
+import { exportStory, EXPORT_STORY_NOTICE, shareExport } from "@/lib/exportStory";
+import StoryEditor, { type StoryDraft } from "./StoryEditor";
+import { StoryPlayer } from "./StoryPlayer";
+import SocialShare from "./SocialShare";
+import MemberOverview from "./MemberOverview";
+
+export type NetworkAuth = { isAuthenticated: boolean; loading: boolean; userName?: string | null; userId?: number; error?: boolean; onRetry: () => void; onSignIn: () => void };
+type Navigate = (path: string) => void;
+const message = (error: unknown) => error instanceof Error ? error.message : "Something went wrong. Please try again.";
+const link = (type: "project" | "challenge", id: number) => `${window.location.origin}/${type}/${id}`;
+const validId = (id: string) => /^\d+$/.test(id) && Number(id) > 0 && Number(id) <= 2147483647;
+
+function Notice({ children, error = false }: { children: React.ReactNode; error?: boolean }) {
+  return <div className={`network-notice ${error ? "is-error" : ""}`} role={error ? "alert" : "status"}>{children}</div>;
+}
+export function AuthenticityDisclosure({ creatorAuthenticityAttested }: { creatorAuthenticityAttested: boolean }) {
+  return <section className="story-context" aria-label="Creator footage attestation"><p className="eyebrow">CREATOR FOOTAGE ATTESTATION</p><p>{creatorAuthenticityAttested ? "The creator attests that the footage shows real work performed by the credited person, is not AI-generated, and has not been visually altered to misrepresent the work or result. Ordinary truthful trims and captions are allowed." : "No creator footage attestation is on record for this story."}</p><p>Footage is not independently verified. Nobody can reliably determine from video alone whether it is AI-generated or accurately represents the work. Sign in and use Report for suspected fabricated or misleading work.</p></section>;
+}
+function SignInPrompt({ auth, text }: { auth: NetworkAuth; text: string }) {
+  return <div className="sign-in-banner"><div><strong>{auth.loading ? "Checking your session…" : auth.error ? "Unable to check your session." : "Sign in to take part."}</strong><p>{auth.error ? "Check your connection and try again." : text}</p></div>{!auth.loading && (auth.error ? <button className="button-dark" type="button" onClick={auth.onRetry}>Try again</button> : <button className="button-dark" type="button" onClick={auth.onSignIn}>Sign in <ArrowRight size={16} /></button>)}</div>;
+}
+function toBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Could not read the selected file."));
+    reader.onload = () => typeof reader.result === "string" && reader.result.includes(",") ? resolve(reader.result.split(",")[1]) : reject(new Error("Could not read the selected file."));
+    reader.readAsDataURL(file);
+  });
+}
+function Field({ label, children }: { label: string; children: React.ReactNode }) { return <label className="network-field"><span>{label}</span>{children}</label>; }
+function More({ hasMore, loading, onClick }: { hasMore?: boolean; loading: boolean; onClick: () => void }) {
+  return hasMore ? <button className="button-outline more-button" type="button" disabled={loading} onClick={onClick}>{loading ? "Loading…" : "Load more"}</button> : null;
+}
+
+export function Composer({ auth, challenge, onBack, navigate }: { auth: NetworkAuth; challenge?: { id: number; title: string; profession: string }; onBack: () => void; navigate: Navigate }) {
+  const utils = trpc.useUtils();
+  const upload = trpc.network.clips.upload.useMutation();
+  const publish = trpc.network.projects.publish.useMutation();
+  const cache = useRef(new Map<File, string>());
+  // Keep the originating account even if the session changes during a draft.
+  const originatingUserId = useRef(auth.userId).current;
+  const [published, setPublished] = useState<{ id: number; draft: StoryDraft } | null>(null);
+  const [exportFile, setExportFile] = useState<File | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [exportStatus, setExportStatus] = useState("");
+  if (!auth.isAuthenticated) return <div className="single-page"><div className="page-heading"><p className="eyebrow">YOUR WORK, YOUR STORY</p><h1>Show the work<span className="orange">.</span></h1><p className="page-deck">Bring people along for the whole process.</p></div><SignInPrompt auth={auth} text="A real account is needed to upload or publish." /></div>;
+  async function submit(draft: StoryDraft) {
+    if (typeof originatingUserId !== "number" || !Number.isSafeInteger(originatingUserId) || originatingUserId <= 0) throw new Error("Your original account could not be confirmed. Reopen the composer and try again.");
+    if (!draft.rightsAttested) throw new Error("Confirm permission and truthful representation before uploading.");
+    if (!draft.authenticityAttested) throw new Error("Confirm the separate footage attestation before uploading.");
+    const clips: { stage: "before" | "process" | "after"; storageKey: string; start: number; end: number; caption: string }[] = [];
+    try {
+      for (const clip of draft.clips) {
+        const mime = clip.file.type;
+        if (mime !== "video/mp4" && mime !== "video/webm" && mime !== "video/quicktime") throw new Error("Choose an MP4, MOV or WebM video.");
+        if (!clip.file.size || clip.file.size > 20 * 1024 * 1024) throw new Error("Each video must be non-empty and no larger than 20 MB.");
+        let key = cache.current.get(clip.file);
+        if (!key) {
+          const result = await upload.mutateAsync({ expectedUserId: originatingUserId, filename: clip.file.name, mimeType: mime, base64: await toBase64(clip.file) });
+          key = result.key;
+          cache.current.set(clip.file, key);
+        }
+        clips.push({ stage: clip.stage, storageKey: key, start: clip.start, end: clip.end, caption: clip.caption });
+      }
+      const result = await publish.mutateAsync({ expectedUserId: originatingUserId, title: draft.title, description: draft.description, profession: draft.profession, workType: draft.workType, clips, challengeId: challenge?.id ?? null, rightsConsent: true, truthfulWork: true, authenticityAttestation: draft.authenticityAttested });
+      setPublished({ id: result.id, draft });
+      void utils.network.projects.list.invalidate();
+      if (challenge) void utils.network.challenges.entries.invalidate({ challengeId: challenge.id });
+    } catch (error) {
+      throw new Error(`${message(error)} If an upload already completed, its original may remain in storage even if publishing fails.`);
+    }
+  }
+  async function doExport() {
+    if (!published) return;
+    setExportBusy(true); setExportStatus(""); setExportFile(null);
+    try {
+      const file = await exportStory(published.draft.clips.map(({ file, start, end, stage }) => ({ file, start, end, stage })), setProgress);
+      setExportFile(file); setExportStatus("Export ready. Captions are not included; check the video and audio before sharing.");
+    } catch (error) { setExportStatus(message(error)); }
+    finally { setExportBusy(false); }
+  }
+  async function doShareExport() {
+    if (!exportFile) return;
+    try { const result = await shareExport(exportFile); setExportStatus(result === "share-opened" ? "Share dialog closed; this does not confirm a post was published." : "Download started."); }
+    catch (error) { setExportStatus(error instanceof Error && error.name === "AbortError" ? "Sharing cancelled." : message(error)); }
+  }
+  return <div className="single-page"><div className="network-notice"><strong>Before you publish:</strong> Your story is public even if your profile is private. Viewers may access the full original uploaded video and audio through storage links, including footage and audio trimmed out of the story. Hiding a story does not delete the originals. Leave out private client details before uploading.<br /><br /><strong>Prototype upload limits:</strong> Up to 20 MB per clip, 40 MB per account and 100 MB across the app. Failed uploads can still count toward these limits.</div>{challenge && <p className="field-note">One currently public entry per account per challenge. To enter again, open your previous story and select Hide story first. Hiding does not delete the original files, which may still be accessible via storage links.</p>}<StoryEditor onPublish={submit} onCancel={onBack} defaultProfession={challenge?.profession} challengeTitle={challenge?.title} /><p className="field-note publish-privacy-note">Publishing makes this story public. Hiding it later removes it from public listings but does not erase the uploaded media, which may remain accessible via storage URLs. Original files cannot currently be physically deleted.</p>{published && <section className="network-panel export-panel"><p className="eyebrow">YOUR STORY IS LIVE</p><h2>Take it with you.</h2><p>Open your story to share its link, or make an optional video file from the selected clips.</p><div className="network-actions"><button type="button" className="button-dark" onClick={() => navigate(`/project/${published.id}`)}>View your story <ArrowRight size={16} /></button><button type="button" className="button-outline" disabled={exportBusy} onClick={() => void doExport()}>{exportBusy ? `Exporting ${Math.round(progress * 100)}%` : "Export video"}</button>{exportFile && <button type="button" className="button-outline" onClick={() => void doShareExport()}>Share or download file</button>}</div><p className="field-note">{EXPORT_STORY_NOTICE} Captions are not included. This does not publish to a social account.</p>{exportStatus && <p className="field-note" role="status">{exportStatus}</p>}</section>}</div>;
+}
+
+export function ProfileScreen({ auth, navigate }: { auth: NetworkAuth; navigate: Navigate }) {
+  const utils = trpc.useUtils();
+  const originatingUserId = useRef(auth.userId).current;
+  const profile = trpc.network.profile.me.useQuery(undefined, { enabled: auth.isAuthenticated, retry: false, refetchOnWindowFocus: false });
+  const resume = trpc.network.profile.getResume.useQuery(undefined, { enabled: auth.isAuthenticated, retry: false, refetchOnWindowFocus: false });
+  const stories = trpc.network.projects.list.useInfiniteQuery({ limit: 20, userId: auth.userId }, { enabled: auth.isAuthenticated && !!auth.userId, getNextPageParam: last => last.nextCursor ?? undefined });
+  const save = trpc.network.profile.upsert.useMutation();
+  const upload = trpc.network.profile.uploadResume.useMutation();
+  const remove = trpc.network.profile.deleteResume.useMutation();
+  const [form, setForm] = useState({ displayName: "", profession: "", location: "", bio: "", isPublic: true, openToWork: false });
+  const [status, setStatus] = useState("");
+  const [resumeStatus, setResumeStatus] = useState("");
+  useEffect(() => {
+    if (!profile.isSuccess) return;
+    const p = profile.data;
+    setForm({ displayName: p?.displayName ?? auth.userName ?? "", profession: p?.profession ?? "", location: p?.location ?? "", bio: p?.bio ?? "", isPublic: p?.isPublic ?? true, openToWork: p?.openToWork ?? false });
+  }, [profile.isSuccess, profile.data, auth.userName]);
+  async function saveProfile(event: FormEvent) {
+    event.preventDefault(); setStatus("");
+    try { await save.mutateAsync({ ...form, displayName: form.displayName.trim(), profession: form.profession.trim(), location: form.location.trim() || null, bio: form.bio.trim() || null }); await utils.network.profile.me.invalidate(); setStatus("Profile saved."); }
+    catch (error) { setStatus(message(error)); }
+  }
+  async function uploadPdf(file?: File) {
+    if (!file) return;
+    setResumeStatus("");
+    if (typeof originatingUserId !== "number" || !Number.isSafeInteger(originatingUserId) || originatingUserId <= 0) { setResumeStatus("Your original account could not be confirmed. Reopen your profile and try again."); return; }
+    if (!/\.pdf$/i.test(file.name) || (file.type && file.type !== "application/pdf")) { setResumeStatus("Choose a PDF file."); return; }
+    if (!file.size || file.size > 2 * 1024 * 1024) { setResumeStatus("The PDF must be non-empty and no larger than 2 MB."); return; }
+    try { await upload.mutateAsync({ expectedUserId: originatingUserId, filename: file.name, base64: await toBase64(file) }); await resume.refetch(); setResumeStatus("Résumé saved privately."); }
+    catch (error) { setResumeStatus(message(error)); }
+  }
+  function downloadPdf() {
+    if (!resume.data) return;
+    try {
+      const bytes = Uint8Array.from(atob(resume.data.contentBase64), c => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+      const a = document.createElement("a"); a.href = url; a.download = resume.data.filename; a.click(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch { setResumeStatus("Could not open this PDF on your device."); }
+  }
+  const items = stories.data?.pages.flatMap(page => page.items) ?? [];
+  return <div className="single-page profile-page"><div className="page-heading"><p className="eyebrow"><span className="orange-dot" /> YOUR CORNER OF THE WORKSHOP</p><h1>Make it<br /><em>yours.</em></h1><p className="page-deck">Your craft is the headline. Share as much or as little as you like.</p></div>
+    {auth.isAuthenticated && <MemberOverview profile={{ data: profile.data, loading: profile.isLoading || profile.isFetching, error: profile.isError, retry: () => { void profile.refetch(); } }} />}
+    {!auth.isAuthenticated ? <SignInPrompt auth={auth} text="Sign in to save your profile, share stories and manage your private résumé." /> : (profile.isLoading || profile.isFetching) ? <Notice>Loading your profile…</Notice> : profile.isError ? <Notice error>Couldn’t load your profile. {profile.error.message} <button type="button" className="text-link" onClick={() => void profile.refetch()}>Try again</button></Notice> : <>
+      <section className="content-section" id="profile-details"><div className="section-label"><span>PERSONAL DETAILS</span><span className="section-label-trailing">YOUR PROFILE</span></div><form className="network-form" onSubmit={saveProfile}>
+        <div className="network-form-grid"><Field label="Display name *"><input required maxLength={80} value={form.displayName} onChange={e => setForm({ ...form, displayName: e.target.value })} /></Field><Field label="Profession *"><input required maxLength={100} value={form.profession} onChange={e => setForm({ ...form, profession: e.target.value })} placeholder="e.g. Carpenter" /></Field><Field label="General location"><input maxLength={150} value={form.location} onChange={e => setForm({ ...form, location: e.target.value })} placeholder="City or region" /></Field><Field label="Experience / about you"><textarea rows={4} maxLength={3000} value={form.bio} onChange={e => setForm({ ...form, bio: e.target.value })} /></Field></div>
+        <div className="network-checks"><label><input type="checkbox" checked={form.isPublic} onChange={e => setForm({ ...form, isPublic: e.target.checked })} /><span><strong>Public profile</strong><small>Show your profile details on your public stories. Stories remain public separately.</small></span></label><label><input type="checkbox" checked={form.openToWork} onChange={e => setForm({ ...form, openToWork: e.target.checked })} /><span><strong>Open to work</strong><small>Optional and off by default. Visible only when your profile is public.</small></span></label></div>
+        <button type="submit" className="button-dark" disabled={save.isPending}>{save.isPending ? "Saving…" : "Save profile"}</button>{status && <p className="field-note" role="status">{status}</p>}
+      </form></section>
+      <section className="content-section"><div className="section-label"><span>OPTIONAL RÉSUMÉ</span><span className="section-label-trailing">PRIVATE</span></div><div className="resume-row"><div className="resume-icon"><FileText size={21} /></div><div className="resume-copy"><h3>For your eyes only</h3><p>Optional PDF, up to 2 MB. Only you can access it; being open to work does not share it.</p></div></div>{(resume.isLoading || resume.isFetching) ? <p className="field-note">Checking your résumé…</p> : resume.isError ? <Notice error>Couldn’t load résumé status. {resume.error.message} <button type="button" className="text-link" onClick={() => void resume.refetch()}>Try again</button></Notice> : <><p className="field-note">{resume.data ? `On file: ${resume.data.filename}` : "No résumé on file."}</p><div className="network-actions"><label className={`button-outline upload-label ${upload.isPending ? "is-disabled" : ""}`}>{upload.isPending ? "Uploading…" : resume.data ? "Replace PDF" : "Upload PDF"}<input type="file" accept="application/pdf,.pdf" disabled={upload.isPending} onChange={e => { void uploadPdf(e.target.files?.[0]); e.target.value = ""; }} /></label>{resume.data && <><button type="button" className="button-outline" onClick={downloadPdf}>Download my PDF</button><button type="button" className="button-outline" disabled={remove.isPending} onClick={() => { if (window.confirm("Remove your private résumé?")) void remove.mutateAsync().then(() => resume.refetch()).then(() => setResumeStatus("Résumé removed.")).catch(error => setResumeStatus(message(error))); }}>Remove</button></>}</div></>}{resumeStatus && <p className="field-note" role="status">{resumeStatus}</p>}</section>
+      <section className="content-section" id="your-public-stories"><div className="section-label"><span>YOUR PUBLIC STORIES</span></div>{stories.isLoading ? <Notice>Loading your stories…</Notice> : stories.isError ? <Notice error>Couldn’t load your stories. {stories.error.message}</Notice> : !items.length ? <Notice>No public stories yet.</Notice> : <div className="challenge-list">{items.map(item => <article className="challenge-item" key={item.id}><div><span className="eyebrow">{item.profession}</span><h3>{item.title}</h3></div><button className="icon-button" type="button" aria-label={`Open ${item.title}`} onClick={() => navigate(`/project/${item.id}`)}><ArrowRight size={20} /></button></article>)}</div>}<More hasMore={stories.hasNextPage} loading={stories.isFetchingNextPage} onClick={() => void stories.fetchNextPage()} /></section>
+    </>}
+  </div>;
+}
+
+export function ChallengeControls({ auth, navigate }: { auth: NetworkAuth; navigate: Navigate }) {
+  const examples = trpc.network.challenges.examples.useQuery(undefined, { retry: false });
+  const create = trpc.network.challenges.create.useMutation();
+  const utils = trpc.useUtils();
+  const [form, setForm] = useState({ title: "", profession: "", description: "" });
+  const [error, setError] = useState("");
+  async function start(input: { title: string; profession: string; description: string } | { exampleId: 1 | 2 }) {
+    setError("");
+    try { const result = await create.mutateAsync(input); void utils.network.challenges.list.invalidate(); navigate(`/challenge/${result.id}`); }
+    catch (e) { setError(message(e)); }
+  }
+  return <><section className="content-section"><div className="section-label"><span>START A CHALLENGE</span><span className="section-label-trailing">YOUR IDEA</span></div>{!auth.isAuthenticated ? <SignInPrompt auth={auth} text="Sign in to create a real challenge from your own idea or a suggestion." /> : <form className="network-form" onSubmit={e => { e.preventDefault(); void start({ title: form.title.trim(), profession: form.profession.trim(), description: form.description.trim() }); }}><div className="network-form-grid"><Field label="Challenge title *"><input required maxLength={160} value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} /></Field><Field label="Profession *"><input required maxLength={100} value={form.profession} onChange={e => setForm({ ...form, profession: e.target.value })} /></Field><Field label="What should people show? *"><textarea required maxLength={3000} rows={3} value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} /></Field></div><button className="button-dark" type="submit" disabled={create.isPending}>{create.isPending ? "Creating…" : "Create challenge"}</button></form>}{error && <Notice error>{error}</Notice>}</section>
+  <section className="content-section"><div className="section-label"><span>NEED AN IDEA?</span><span className="section-label-trailing">SUGGESTIONS, NOT LIVE CHALLENGES</span></div>{examples.isLoading ? <Notice>Loading suggestions…</Notice> : examples.isError ? <Notice error>Couldn’t load suggestions. {examples.error.message}</Notice> : examples.data?.map(example => <article className="challenge-item" key={example.exampleId}><div><p className="eyebrow">SUGGESTION · {example.profession}</p><h3>{example.title}</h3><p>{example.description}</p></div><button className="button-outline" type="button" disabled={create.isPending} onClick={() => { if (!auth.isAuthenticated) { if (auth.error) auth.onRetry(); else auth.onSignIn(); return; } if (example.exampleId === 1 || example.exampleId === 2) void start({ exampleId: example.exampleId }); }}>Create</button></article>)}</section></>;
+}
+
+export function ChallengeDetail({ id: rawId, auth, navigate, onTitle }: { id: string; auth: NetworkAuth; navigate: Navigate; onTitle: (title: string) => void }) {
+  const id = Number(rawId);
+  const valid = validId(rawId);
+  const list = trpc.network.challenges.list.useInfiniteQuery({ limit: 50 }, { enabled: valid, getNextPageParam: last => last.nextCursor ?? undefined });
+  const entries = trpc.network.challenges.entries.useInfiniteQuery({ challengeId: valid ? id : 1, limit: 20 }, { enabled: valid, getNextPageParam: last => last.nextCursor ?? undefined, retry: false });
+  const vote = trpc.network.challenges.vote.useMutation();
+  const [entering, setEntering] = useState(false);
+  const [voteStatus, setVoteStatus] = useState("");
+  const [voted, setVoted] = useState(false);
+  const challenge = list.data?.pages.flatMap(page => page.items).find(item => item.id === id);
+  useEffect(() => { if (challenge) onTitle(`${challenge.title} | Community challenge — WorkRival`); }, [challenge?.title, onTitle]);
+  useEffect(() => { if (valid && !challenge && list.hasNextPage && !list.isFetching && !list.isError) void list.fetchNextPage(); }, [valid, challenge, list.hasNextPage, list.isFetching, list.isError, list.fetchNextPage]);
+  if (!valid) return <div className="single-page"><Notice error>Invalid challenge link.</Notice></div>;
+  if (list.isError || entries.isError) return <div className="single-page"><button className="back-link" onClick={() => navigate("/")}><ArrowLeft size={16} /> Back to Discover</button><Notice error>Couldn’t load this challenge. {list.error?.message || entries.error?.message}</Notice></div>;
+  if (!challenge && (list.isLoading || list.isFetching || list.hasNextPage)) return <div className="single-page"><Notice>Loading challenge…</Notice></div>;
+  if (!challenge) return <div className="single-page"><Notice error>Challenge not found.</Notice></div>;
+  if (entering) return <Composer key={id} auth={auth} challenge={challenge} onBack={() => setEntering(false)} navigate={navigate} />;
+  const items = entries.data?.pages.flatMap(page => page.items) ?? [];
+  async function castVote(projectId: number) {
+    if (!auth.isAuthenticated) { if (auth.error) auth.onRetry(); else auth.onSignIn(); return; }
+    setVoteStatus("");
+    try { await vote.mutateAsync({ challengeId: id, projectId }); setVoted(true); setVoteStatus("Your community choice vote was recorded."); await entries.refetch(); }
+    catch (error) { setVoteStatus(message(error)); }
+  }
+  return <div className="single-page"><button className="back-link" type="button" onClick={() => navigate("/")}><ArrowLeft size={16} /> Back to Discover</button><div className="page-heading detail-heading"><p className="eyebrow"><span className="orange-dot" /> {challenge.profession} · {challenge.isExample ? "CREATED FROM A SUGGESTION" : "COMMUNITY CHALLENGE"}</p><h1>{challenge.title}<span className="orange">.</span></h1><p className="page-deck">{challenge.description}</p></div><div className="network-actions"><button type="button" className="button-dark" onClick={() => setEntering(true)}>Enter with a story <ArrowRight size={16} /></button><SocialShare title={challenge.title} url={link("challenge", id)} label="Share challenge" /></div><p className="field-note">One currently public entry per account per challenge. To enter again, open your previous story and select Hide story first. Hiding does not delete the original files, which may still be accessible via storage links.</p><div className="challenge-feature detail-feature"><div className="challenge-feature-icon"><Trophy size={26} /></div><div><p className="eyebrow">COMMUNITY CHOICE</p><h2>Recognition, not a qualification.</h2><p>Each signed-in member can vote once per challenge. A vote is appreciation, not proof of skill or a hiring score.</p></div></div><section className="content-section"><div className="section-label"><span>THE ENTRIES</span><span className="section-label-trailing">COMMUNITY STORIES</span></div>{entries.isLoading ? <Notice>Loading entries…</Notice> : !items.length ? <Notice>No entries yet. Be the first to share your work.</Notice> : <div className="entry-list">{items.map(item => <article className="entry-item" key={item.id}><button className="entry-story" type="button" onClick={() => navigate(`/project/${item.id}`)}><span className="eyebrow">{item.profession} · {item.author.displayName}</span><h3>{item.title}</h3><p>{item.description}</p><span className="entry-link">View story <ArrowRight size={15} /></span></button><div className="entry-vote"><span>{item.voteCount} {item.voteCount === 1 ? "vote" : "votes"}</span><button className="button-outline" type="button" disabled={vote.isPending || voted} onClick={() => void castVote(item.id)}>{voted ? "Vote recorded" : "Vote"}</button></div></article>)}</div>}<p className="field-note" role="status">{voteStatus}</p><More hasMore={entries.hasNextPage} loading={entries.isFetchingNextPage} onClick={() => void entries.fetchNextPage()} /></section></div>;
+}
+
+export function ProjectDetail({ id: rawId, auth, navigate, onTitle }: { id: string; auth: NetworkAuth; navigate: Navigate; onTitle: (title: string) => void }) {
+  const id = Number(rawId), valid = validId(rawId);
+  const project = trpc.network.projects.get.useQuery({ id: valid ? id : 1 }, { enabled: valid, retry: false });
+  const author = trpc.network.profile.get.useQuery({ userId: project.data?.userId ?? 1 }, { enabled: !!project.data?.userId, retry: false });
+  const hide = trpc.network.projects.hide.useMutation();
+  const report = trpc.network.reports.create.useMutation();
+  const utils = trpc.useUtils();
+  const [hidden, setHidden] = useState(false);
+  const [status, setStatus] = useState("");
+  const [reporting, setReporting] = useState(false);
+  const [reason, setReason] = useState("");
+  const [details, setDetails] = useState("");
+  useEffect(() => { if (hidden) onTitle("WorkRival — Show the work"); else if (project.data) onTitle(`${project.data.title} | Work story — WorkRival`); }, [project.data?.title, hidden, onTitle]);
+  if (!valid) return <div className="single-page"><Notice error>Invalid project link.</Notice></div>;
+  if (hidden) return <div className="single-page"><Notice>Story hidden from public listings. Uploaded media may still be accessible via storage URLs; the original files have not been deleted.</Notice><button className="button-outline" type="button" onClick={() => navigate("/")}>Back to Discover</button></div>;
+  if (project.isLoading) return <div className="single-page"><Notice>Loading story…</Notice></div>;
+  if (project.isError || !project.data) return <div className="single-page"><Notice error>Couldn’t load this story. {project.error?.message}</Notice><button className="button-outline" type="button" onClick={() => navigate("/")}>Back to Discover</button></div>;
+  const p = project.data;
+  async function submitReport(event: FormEvent) {
+    event.preventDefault(); setStatus("");
+    try { await report.mutateAsync({ projectId: id, reason: reason.trim(), details: details.trim() || null }); setReporting(false); setStatus("Report submitted. Thank you."); }
+    catch (error) { setStatus(message(error)); }
+  }
+  async function hideStory() {
+    if (!window.confirm("Hide this story from public listings? Uploaded media may still be accessible via storage URLs, and the original files will not be deleted.")) return;
+    try { await hide.mutateAsync({ id }); setHidden(true); void utils.network.projects.list.invalidate(); void utils.network.challenges.entries.invalidate(); }
+    catch (error) { setStatus(message(error)); }
+  }
+  return <div className="single-page"><button className="back-link" type="button" onClick={() => navigate("/")}><ArrowLeft size={16} /> Back to Discover</button><div className="page-heading detail-heading"><p className="eyebrow"><span className="orange-dot" /> {p.profession} · {p.workType === "client" ? "CLIENT WORK" : "PRACTICE"}</p><h1>{p.title}<span className="orange">.</span></h1><p className="page-deck">By {p.author.displayName}{author.data?.location ? ` · ${author.data.location}` : ""}</p>{author.data?.openToWork && <p className="availability-badge">OPEN TO WORK</p>}</div><StoryPlayer clips={p.clips.map(clip => ({ stage: clip.stage, url: clip.url, start: clip.start, end: clip.end, caption: clip.caption }))} /><AuthenticityDisclosure creatorAuthenticityAttested={p.creatorAuthenticityAttested} /><section className="story-context"><p className="eyebrow">THE STORY BEHIND THE WORK</p><p>{p.description}</p>{author.data?.bio && <><p className="eyebrow">ABOUT THE MAKER</p><p>{author.data.bio}</p></>}</section><div className="network-actions"><SocialShare title={p.title} url={link("project", id)} label="Share story" />{p.challengeId && <button className="button-outline" type="button" onClick={() => navigate(`/challenge/${p.challengeId}`)}>View challenge</button>}{auth.userId === p.userId && <button className="button-outline" type="button" disabled={hide.isPending} onClick={() => void hideStory()}>{hide.isPending ? "Hiding…" : "Hide story"}</button>}<button className="button-outline" type="button" onClick={() => { if (!auth.isAuthenticated) { if (auth.error) auth.onRetry(); else auth.onSignIn(); return; } setReporting(!reporting); }}><Flag size={16} /> Report suspected fabricated or misleading work</button></div><p className="field-note">Cuts and captions can leave out context. Footage edited before upload can’t be verified. Sharing a link is not direct video publishing.</p>{reporting && <form className="network-form report-form" onSubmit={e => void submitReport(e)}><Field label="Reason *"><input required maxLength={200} placeholder="e.g. suspected fabricated or misleading work" value={reason} onChange={e => setReason(e.target.value)} /></Field><Field label="Details (optional)"><textarea maxLength={2000} rows={3} value={details} onChange={e => setDetails(e.target.value)} /></Field><button className="button-dark" type="submit" disabled={report.isPending}>{report.isPending ? "Sending…" : "Send report"}</button></form>}{status && <p className="field-note" role="status">{status}</p>}</div>;
+}

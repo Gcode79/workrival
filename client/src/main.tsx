@@ -1,7 +1,9 @@
 import { trpc } from "@/lib/trpc";
+import { installAuthCacheGuard } from "@/_core/hooks/authCache";
 import { COOKIE_NAME, UNAUTHED_ERR_MSG } from '@shared/const';
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { hashKey, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { httpBatchLink, TRPCClientError } from "@trpc/client";
+import { getMutationKey, getQueryKey } from "@trpc/react-query";
 import { createRoot } from "react-dom/client";
 import superjson from "superjson";
 import App from "./App";
@@ -9,6 +11,10 @@ import { startLogin } from "./const";
 import "./index.css";
 
 const queryClient = new QueryClient();
+const authQueryKey = getQueryKey(trpc.auth.me, undefined, "query");
+installAuthCacheGuard(queryClient, authQueryKey);
+const authQueryHash = hashKey(authQueryKey);
+const logoutMutationHash = hashKey(getMutationKey(trpc.auth.logout));
 
 const redirectToLoginIfUnauthorized = (error: unknown) => {
   if (!(error instanceof TRPCClientError)) return;
@@ -24,7 +30,7 @@ const redirectToLoginIfUnauthorized = (error: unknown) => {
 queryClient.getQueryCache().subscribe(event => {
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.query.state.error;
-    redirectToLoginIfUnauthorized(error);
+    if (event.query.queryHash !== authQueryHash) redirectToLoginIfUnauthorized(error);
     console.error("[API Query Error]", error);
   }
 });
@@ -32,7 +38,8 @@ queryClient.getQueryCache().subscribe(event => {
 queryClient.getMutationCache().subscribe(event => {
   if (event.type === "updated" && event.action.type === "error") {
     const error = event.mutation.state.error;
-    redirectToLoginIfUnauthorized(error);
+    // Settings must be able to report an unconfirmed logout instead of navigating away.
+    if (hashKey(event.mutation.options.mutationKey ?? []) !== logoutMutationHash) redirectToLoginIfUnauthorized(error);
     console.error("[API Mutation Error]", error);
   }
 });
