@@ -1,6 +1,6 @@
 # WorkRival: test evidence and launch blockers
 
-This is an early prototype, not a production-ready public service. The record below describes checks performed on November 5, 2026; it is not a guarantee that the software is defect-free or secure in every environment.
+This is an early prototype, not a production-ready public service. The test record below describes checks performed on November 5, 2026; it is not a guarantee that the software is defect-free or secure in every environment. A separate read-back verified the new private Supabase bucket on November 6, 2026; no objects were uploaded.
 
 ## Checks performed
 
@@ -16,7 +16,7 @@ The reproducible opt-in isolated test and its strict local-database guards are i
 ## Known gaps before public launch
 
 1. **Social connections:** Instagram, Facebook, TikTok and YouTube account connection, social login, importing, and direct API publishing are not implemented. Native sharing and copying a link are not equivalent. Developer credentials, supported permissions, provider review and a verified free usage path are prerequisites; some requested operations may not be supported for every account type. See `social-integrations.md`.
-2. **Video privacy and deletion:** The current storage exposes original video URLs and cannot delete originals. To avoid putting new footage at risk, video upload and story publication now fail closed until private access-controlled storage and deletion are implemented. This means public posting is intentionally unavailable in this build. Database inspection found no rows in the checked media tables, but object-store orphan status was not independently verified. Do not re-enable video posting by changing the flag alone.
+2. **Video privacy and deletion:** A private Supabase Storage bucket was created and verified on the main WorkRival project with a 20 MiB limit and an MP4/WebM/QuickTime allowlist; staging was not accessed and no objects were uploaded. The application has not been wired to this bucket, and its current storage still exposes original-video URLs and cannot delete originals. Video upload and story publication therefore remain fail-closed and public posting is unavailable. Do not re-enable video posting by changing the flag alone. See `supabase-setup-notes.md`.
 3. **Authenticity:** Creators attest to real, non-AI-generated footage and honest results. The app does not verify that claim or reliably detect all AI-generated or edited videos. A report is an allegation, not proof. See `authenticity-research.md`.
 4. **Moderation:** Members can report public work stories, and an admin can review those reports and hide a reported story. Profiles and challenge text do not yet have equivalent reporting and hiding controls. Abuse response, appeals, escalation and object deletion need work.
 5. **Abuse and cost:** The app checks authentication before parsing large tRPC uploads when media is enabled; video uploads are currently disabled before body parsing. Other request paths still lack proven multi-instance request-rate, concurrency, egress or cost controls, and multiple accounts can exhaust quotas. Database use and hosting can still incur costs. The budget cannot be guaranteed at zero by these controls.
