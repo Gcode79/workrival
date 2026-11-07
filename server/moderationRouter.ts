@@ -25,6 +25,7 @@ export const moderationRouter = router({
   list: adminProcedure.input(z.object({
     limit: z.number().int().min(1).max(50).default(20),
     cursor: id.optional(),
+    direction: z.literal("forward").optional(),
   }).strict().default({ limit: 20 })).query(async ({ ctx, input }) => {
     ctx.res.setHeader("Cache-Control", "private, no-store");
     const db = await requireDb();

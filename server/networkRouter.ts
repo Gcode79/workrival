@@ -225,6 +225,7 @@ function publishFingerprint(input: z.infer<typeof publishInput>): string {
 const listInput = z.object({
   limit: z.number().int().min(1).max(50).default(20),
   cursor: id.optional(),
+  direction: z.literal("forward").optional(),
   userId: id.optional(),
   challengeId: id.optional(),
 }).strict().default({ limit: 20 });
@@ -411,7 +412,11 @@ export const networkRouter = router({
   }),
   challenges: router({
     examples: publicProcedure.query(() => EXAMPLE_CHALLENGES.map(({ id, ...example }) => ({ exampleId: id, ...example }))),
-    list: publicProcedure.input(z.object({ limit: z.number().int().min(1).max(50).default(20), cursor: id.optional() }).strict().default({ limit: 20 })).query(async ({ input }) => {
+    list: publicProcedure.input(z.object({
+      limit: z.number().int().min(1).max(50).default(20),
+      cursor: id.optional(),
+      direction: z.literal("forward").optional(),
+    }).strict().default({ limit: 20 })).query(async ({ input }) => {
       const db = await requireDb();
       const conditions = [eq(challenges.visibility, "public")];
       if (input.cursor) conditions.push(lt(challenges.id, input.cursor));
@@ -433,7 +438,12 @@ export const networkRouter = router({
       });
       return { id: challengeId };
     }),
-    entries: publicProcedure.input(z.object({ challengeId: id, limit: z.number().int().min(1).max(50).default(20), cursor: id.optional() }).strict()).query(async ({ input }) => {
+    entries: publicProcedure.input(z.object({
+      challengeId: id,
+      limit: z.number().int().min(1).max(50).default(20),
+      cursor: id.optional(),
+      direction: z.literal("forward").optional(),
+    }).strict()).query(async ({ input }) => {
       await requireChallenge(input.challengeId);
       const page = await readProjects(input);
       const ids = page.items.map(item => item.id);

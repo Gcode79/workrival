@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { TrpcContext } from "./_core/context";
 import { challengeVotes, challenges, profiles, projectClips, projects, reports, resumes, uploadBudgetLock, uploads } from "../drizzle/schema";
 import { Composer, createDraftPublishGuard } from "../client/src/components/NetworkViews";
+import { ChallengesView, DiscoverView } from "../client/src/pages/Home";
 
 const state = vi.hoisted(() => ({
   db: null as any,
@@ -23,6 +24,7 @@ const state = vi.hoisted(() => ({
   put: vi.fn(),
 }));
 const composer = vi.hoisted(() => ({ submit: null as null | ((draft: any) => Promise<void>), upload: vi.fn(), publish: vi.fn(), invalidate: vi.fn() }));
+vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({}) }));
 vi.mock("@/lib/trpc", () => ({ trpc: {
   useUtils: () => ({ network: { projects: { list: { invalidate: composer.invalidate } }, challenges: { entries: { invalidate: composer.invalidate } } } }),
   network: { clips: { upload: { useMutation: () => ({ mutateAsync: composer.upload }) } }, projects: { publish: { useMutation: () => ({ mutateAsync: composer.publish }) } } },
@@ -267,6 +269,25 @@ beforeEach(() => {
 });
 
 describe("network security and contracts", () => {
+  it("accepts the forward direction sent by tRPC infinite queries", async () => {
+    state.results.push([], [], [{ id: 1 }], []);
+    const caller = appRouter.createCaller(context());
+    expect(await caller.network.projects.list({ limit: 20, direction: "forward" })).toEqual({ items: [], nextCursor: null });
+    expect(await caller.network.challenges.list({ limit: 20, direction: "forward" })).toEqual({ items: [], nextCursor: null });
+    expect(await caller.network.challenges.entries({ challengeId: 1, limit: 20, direction: "forward" })).toEqual({ items: [], nextCursor: null });
+  });
+
+  it("shows a retry message instead of exposing raw validation details in feed errors", () => {
+    const raw = '[{"code":"unrecognized_keys","keys":["direction"],"message":"Unrecognized key: \\"direction\\""}]';
+    const discover = renderToStaticMarkup(React.createElement(DiscoverView, { projects: [], onNavigate: () => {}, error: raw }));
+    const challengeList = renderToStaticMarkup(React.createElement(ChallengesView, { challenges: [], error: raw }));
+    for (const markup of [discover, challengeList]) {
+      expect(markup).toContain("Try again");
+      expect(markup).not.toContain("unrecognized_keys");
+      expect(markup).not.toContain("Unrecognized key");
+    }
+  });
+
   it("requires real authentication for every write and private read", async () => {
     const caller = appRouter.createCaller(context(null));
     const actions = [

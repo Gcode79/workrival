@@ -112,7 +112,7 @@ describe("internal report moderation", () => {
   it("paginates real joined reports newest-first with only the required fields and no-store", async () => {
     const ctx = context("admin");
     const caller = appRouter.createCaller(ctx);
-    const first = await caller.moderation.list({ limit: 2 });
+    const first = await caller.moderation.list({ limit: 2, direction: "forward" });
     expect(first.items.map(item => item.id)).toEqual([10, 9]);
     expect(first.nextCursor).toBe(9);
     expect(first.items[0]).toEqual({ id: 10, projectId: 101, projectTitle: "A project", visibility: "public", reason: "Concern", details: "Details supplied by member", createdAt: date });
