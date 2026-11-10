@@ -3,6 +3,7 @@ import { startLogin } from "@/const";
 import { trpc } from "@/lib/trpc";
 import { useLocation, useRoute } from "wouter";
 import { ChallengeControls, ChallengeDetail, Composer, ProfileScreen, ProjectDetail } from "@/components/NetworkViews";
+import { SocialConnectionsPanel } from "@/components/SocialConnections";
 import { ModerationPanel } from "@/components/ModerationPanel";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
@@ -240,6 +241,7 @@ export function ProfileView({ profile, onOpenToWorkChange, onResumeUpload, userN
     {!loading && !isAuthenticated && <div className="sign-in-banner"><div><strong>Make space for your work.</strong><p>Sign in to build your profile and share stories.</p></div><button type="button" className="button-dark" onClick={onSignIn}>Sign in <ArrowRight size={16} /></button></div>}
     <section className="profile-section"><SectionLabel>PERSONAL DETAILS</SectionLabel><div className="profile-details"><div><span>Name</span><strong>{profile?.name || userName || (loading ? "Checking session…" : "Not added")}</strong></div><div><span>Profession</span><strong>{profile?.profession || (connected ? "Not added" : "Not connected yet")}</strong></div><div><span>General location</span><strong>{profile?.location || (connected ? "Not added" : "Not connected yet")}</strong></div></div></section>
     <section className="profile-section"><SectionLabel>WORK OPPORTUNITIES</SectionLabel><div className="availability-row"><div><h3>Open to work</h3><p>Let others know you’re open to opportunities. This is optional and off by default.</p></div><button type="button" role="switch" aria-checked={openToWork} aria-label="Open to work" disabled={!isAuthenticated || !onOpenToWorkChange || availabilityBusy} onClick={changeAvailability} className={`switch ${openToWork ? "is-on" : ""}`}><span /></button></div><p className="field-note">{!onOpenToWorkChange ? "Profile settings aren’t connected yet." : openToWork ? "On" : "Off"}</p>{availabilityStatus && <p className="field-note" role="status">{availabilityStatus}</p>}</section>
+    {isAuthenticated && <SocialConnectionsPanel />}
     <section className="profile-section resume-section"><SectionLabel>OPTIONAL RÉSUMÉ</SectionLabel><div className="resume-row"><div className="resume-icon"><FileText size={21} strokeWidth={1.6} /></div><div className="resume-copy"><h3>Optional résumé</h3><p>Upload a PDF if you want to. Your résumé is private by default and is never automatically public.</p>{profile?.hasResume && <p className="field-note"><Check size={14} /> A résumé is on file.</p>}</div></div><label className={`button-outline upload-label ${!isAuthenticated || !onResumeUpload || resumeBusy ? "is-disabled" : ""}`}> {resumeBusy ? "Uploading…" : "Upload PDF"}<input type="file" accept="application/pdf,.pdf" aria-label="Optional résumé, PDF upload" disabled={!isAuthenticated || !onResumeUpload || resumeBusy} onChange={event => { void uploadResume(event.target.files?.[0]); event.target.value = ""; }} /></label>{!onResumeUpload && <p className="field-note">PDF upload isn’t connected yet.</p>}<p className="field-note" role="status">{resumeStatus}</p></section>
   </div>;
 }
@@ -251,6 +253,7 @@ export default function Home() {
   const [location, setLocation] = useLocation();
   const [routeTitle, setRouteTitle] = useState<{ path: string; title: string } | null>(null);
   const onTitle = useCallback((title: string) => setRouteTitle({ path: location, title }), [location]);
+  useEffect(() => { if (new URLSearchParams(window.location.search).has("social")) setTab("profile"); }, []);
   useEffect(() => { document.title = routeTitle?.path === location ? routeTitle.title : "WorkRival — Show the work"; }, [location, routeTitle]);
   const [projectMatch, projectParams] = useRoute("/project/:id");
   const [challengeMatch, challengeParams] = useRoute("/challenge/:id");

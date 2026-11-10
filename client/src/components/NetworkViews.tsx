@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, FileText, Flag, Trophy } from "lucide-react";
+import { Upload as TusUpload } from "tus-js-client";
 import { trpc } from "@/lib/trpc";
+import { previewAuthHeaders } from "@/lib/sessionHeaders";
 import { exportStory, EXPORT_STORY_NOTICE, shareExport } from "@/lib/exportStory";
 import StoryEditor, { type StoryDraft } from "./StoryEditor";
 import { StoryPlayer } from "./StoryPlayer";
@@ -71,6 +73,8 @@ function More({ hasMore, loading, onClick }: { hasMore?: boolean; loading: boole
 export function Composer({ auth, challenge, onBack, navigate }: { auth: NetworkAuth; challenge?: { id: number; title: string; profession: string }; onBack: () => void; navigate: Navigate }) {
   const utils = trpc.useUtils();
   const upload = trpc.network.clips.upload.useMutation();
+  const reserveTus = trpc.network.clips.reserve.useMutation();
+  const completeTus = trpc.network.clips.complete.useMutation();
   const publish = trpc.network.projects.publish.useMutation();
   const cache = useRef(new Map<File, string>());
   const publishGuard = useRef<ReturnType<typeof createDraftPublishGuard> | null>(null);
@@ -79,37 +83,83 @@ export function Composer({ auth, challenge, onBack, navigate }: { auth: NetworkA
   const [published, setPublished] = useState<{ id: number; draft: StoryDraft } | null>(null);
   const [exportFile, setExportFile] = useState<File | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
+  const [transferStatus, setTransferStatus] = useState("");
   const [progress, setProgress] = useState(0);
   const [exportStatus, setExportStatus] = useState("");
   if (!auth.isAuthenticated) return <div className="single-page"><div className="page-heading"><p className="eyebrow">YOUR WORK, YOUR STORY</p><h1>Show the work<span className="orange">.</span></h1><p className="page-deck">Bring people along for the whole process.</p></div><SignInPrompt auth={auth} text="A real account is needed to upload or publish." /></div>;
+  function transferLargeVideo(file: File, uploadId: string, index: number, total: number) {
+    const endpoint = new URL("/api/network/uploads", window.location.origin).toString();
+    return new Promise<void>((resolve, reject) => {
+      const task = new TusUpload(file, {
+        endpoint,
+        chunkSize: 6 * 1024 * 1024,
+        retryDelays: [0, 3000, 5000, 10000, 20000],
+        uploadDataDuringCreation: false,
+        removeFingerprintOnSuccess: true,
+        storeFingerprintForResuming: true,
+        fingerprint: async selected => `workrival:${uploadId}:${selected.size}:${selected.type}:${selected.lastModified}`,
+        headers: previewAuthHeaders(),
+        metadata: { uploadId },
+        onProgress: (sent, size) => {
+          const percent = size > 0 ? Math.floor((sent / size) * 100) : 0;
+          setTransferStatus(`Uploading video ${index + 1} of ${total} · ${percent}%`);
+        },
+        onError: () => reject(new Error("Large video upload stopped. Retry with the unchanged story draft.")),
+        onSuccess: () => resolve(),
+      });
+      let started = false;
+      const start = () => { if (!started) { started = true; task.start(); } };
+      void task.findPreviousUploads().then(previous => {
+        const prior = previous.find(item => item.metadata?.uploadId === uploadId && item.size === file.size);
+        if (prior) task.resumeFromPreviousUpload(prior);
+        start();
+      }).catch(start);
+    });
+  }
   async function submit(draft: StoryDraft) {
     if (typeof originatingUserId !== "number" || !Number.isSafeInteger(originatingUserId) || originatingUserId <= 0) throw new Error("Your original account could not be confirmed. Reopen the composer and try again.");
     if (!draft.rightsAttested) throw new Error("Confirm permission and truthful representation before uploading.");
     if (!draft.authenticityAttested) throw new Error("Confirm the separate footage attestation before uploading.");
     const guard = publishGuard.current ??= createDraftPublishGuard();
     const idempotencyKey = guard.prepare(draft);
-    const clips: { stage: "before" | "process" | "after"; storageKey: string; start: number; end: number; caption: string }[] = [];
+    const clips: { stage: "before" | "process" | "after"; uploadId: string; start: number; end: number; caption: string }[] = [];
     let result: { id: number; hidden?: true };
     try {
-      for (const clip of draft.clips) {
+      for (const [index, clip] of draft.clips.entries()) {
         const mime = clip.file.type;
         if (mime !== "video/mp4" && mime !== "video/webm" && mime !== "video/quicktime") throw new Error("Choose an MP4, MOV or WebM video.");
         if (!clip.file.size || clip.file.size > 20 * 1024 * 1024) throw new Error("Each video must be non-empty and no larger than 20 MB.");
-        let key = cache.current.get(clip.file);
-        if (!key) {
+        let uploadId = cache.current.get(clip.file);
+        if (clip.file.size > 6 * 1024 * 1024) {
+          if (!uploadId) {
+            setTransferStatus(`Preparing large video ${index + 1} of ${draft.clips.length}…`);
+            const reserved = await reserveTus.mutateAsync({ expectedUserId: originatingUserId, filename: clip.file.name, mimeType: mime, byteLength: clip.file.size });
+            uploadId = reserved.uploadId;
+            cache.current.set(clip.file, uploadId);
+          }
+          const resume = await utils.network.clips.resume.fetch({ expectedUserId: originatingUserId, uploadId, byteLength: clip.file.size, mimeType: mime });
+          if (!resume.completed) {
+            await transferLargeVideo(clip.file, uploadId, index, draft.clips.length);
+            await completeTus.mutateAsync({ expectedUserId: originatingUserId, uploadId });
+          }
+        } else if (!uploadId) {
           const result = await upload.mutateAsync({ expectedUserId: originatingUserId, filename: clip.file.name, mimeType: mime, base64: await toBase64(clip.file) });
-          key = result.key;
-          cache.current.set(clip.file, key);
+          uploadId = result.uploadId;
+          cache.current.set(clip.file, uploadId);
         }
-        clips.push({ stage: clip.stage, storageKey: key, start: clip.start, end: clip.end, caption: clip.caption });
+        if (!uploadId) throw new Error("Video upload could not be confirmed.");
+        clips.push({ stage: clip.stage, uploadId, start: clip.start, end: clip.end, caption: clip.caption });
       }
+      setTransferStatus("Publishing your story…");
       guard.markPublishStarted(draft);
       result = await publish.mutateAsync({ expectedUserId: originatingUserId, idempotencyKey, title: draft.title, description: draft.description, profession: draft.profession, workType: draft.workType, clips, challengeId: challenge?.id ?? null, rightsConsent: true, truthfulWork: true, authenticityAttestation: draft.authenticityAttested });
       if (!Number.isSafeInteger(result?.id) || result.id <= 0) throw new Error("Publication could not be confirmed.");
     } catch (error) {
+      setTransferStatus("");
       const retry = guard.hasStarted() ? " The publish may have succeeded. Retry the unchanged draft here or check your stories before leaving; leaving discards this draft's retry key." : " An upload response may have been lost; its reserved capacity and original may remain even if you retry.";
       throw new Error(`${message(error)}${retry}`);
     }
+    setTransferStatus("");
     if (result.hidden) throw new Error(`Story ${result.id} was previously published and is now hidden. It has not been republished. Start a new story only if you intend to publish again.`);
     setPublished({ id: result.id, draft });
     void utils.network.projects.list.invalidate();
@@ -129,7 +179,7 @@ export function Composer({ auth, challenge, onBack, navigate }: { auth: NetworkA
     try { const result = await shareExport(exportFile); setExportStatus(result === "share-opened" ? "Share dialog closed; this does not confirm a post was published." : "Download started."); }
     catch (error) { setExportStatus(error instanceof Error && error.name === "AbortError" ? "Sharing cancelled." : message(error)); }
   }
-  return <div className="single-page"><div className="network-notice" role="status"><strong>Video publishing is paused.</strong> WorkRival has disabled new video uploads and story publishing until private media storage and deletion controls are implemented.</div><div className="network-notice"><strong>Why this is paused:</strong> The current storage can expose original videos, including footage trimmed from a story, and cannot delete those files. Do not upload sensitive client footage.</div>{challenge && <p className="field-note">One currently public entry per account per challenge. To enter again, open your previous story and select Hide story first. Hiding does not delete the original files, which may still be accessible via storage links.</p>}<StoryEditor onPublish={submit} onCancel={onBack} defaultProfession={challenge?.profession} challengeTitle={challenge?.title} /><p className="field-note publish-privacy-note">Video publishing is paused until private source storage and deletion controls are in place.</p>{published && <section className="network-panel export-panel"><p className="eyebrow">YOUR STORY IS LIVE</p><h2>Take it with you.</h2><p>Open your story to share its link, or make an optional video file from the selected clips.</p><div className="network-actions"><button type="button" className="button-dark" onClick={() => navigate(`/project/${published.id}`)}>View your story <ArrowRight size={16} /></button><button type="button" className="button-outline" disabled={exportBusy} onClick={() => void doExport()}>{exportBusy ? `Exporting ${Math.round(progress * 100)}%` : "Export video"}</button>{exportFile && <button type="button" className="button-outline" onClick={() => void doShareExport()}>Share or download file</button>}</div><p className="field-note">{EXPORT_STORY_NOTICE} Captions are not included. This does not publish to a social account.</p>{exportStatus && <p className="field-note" role="status">{exportStatus}</p>}</section>}</div>;
+  return <div className="single-page"><div className="network-notice" role="status"><strong>Video publishing is paused.</strong> Private-storage and deletion code is not enabled until live behavior is validated.</div><div className="network-notice"><strong>Why this is paused:</strong> New private-bucket operations have not been verified against live Storage. Older direct storage links may still expose original videos, including footage trimmed from a story. Do not upload sensitive client footage.</div>{challenge && <p className="field-note">One currently public entry per account per challenge. To enter again, open your previous story and select Hide story first. Hiding blocks new WorkRival playback; older direct storage links may still work.</p>}{transferStatus && <Notice>{transferStatus}</Notice>}<StoryEditor onPublish={submit} onCancel={onBack} defaultProfession={challenge?.profession} challengeTitle={challenge?.title} /><p className="field-note publish-privacy-note">Uploads and story publishing stay disabled until the private bucket, access checks and deletion behavior pass live validation.</p>{published && <section className="network-panel export-panel"><p className="eyebrow">YOUR STORY IS LIVE</p><h2>Take it with you.</h2><p>Open your story to share its link, or make an optional video file from the selected clips.</p><div className="network-actions"><button type="button" className="button-dark" onClick={() => navigate(`/project/${published.id}`)}>View your story <ArrowRight size={16} /></button><button type="button" className="button-outline" disabled={exportBusy} onClick={() => void doExport()}>{exportBusy ? `Exporting ${Math.round(progress * 100)}%` : "Export video"}</button>{exportFile && <button type="button" className="button-outline" onClick={() => void doShareExport()}>Share or download file</button>}</div><p className="field-note">{EXPORT_STORY_NOTICE} Captions are not included. This does not publish to a social account.</p>{exportStatus && <p className="field-note" role="status">{exportStatus}</p>}</section>}</div>;
 }
 
 export function ProfileScreen({ auth, navigate }: { auth: NetworkAuth; navigate: Navigate }) {
@@ -236,13 +286,14 @@ export function ProjectDetail({ id: rawId, auth, navigate, onTitle }: { id: stri
   const report = trpc.network.reports.create.useMutation();
   const utils = trpc.useUtils();
   const [hidden, setHidden] = useState(false);
+  const [hideCleanup, setHideCleanup] = useState<{ enabled: boolean; deleted: number; pending: number; retainedShared: number } | null>(null);
   const [status, setStatus] = useState("");
   const [reporting, setReporting] = useState(false);
   const [reason, setReason] = useState("");
   const [details, setDetails] = useState("");
   useEffect(() => { if (hidden) onTitle("WorkRival — Show the work"); else if (project.data) onTitle(`${project.data.title} | Work story — WorkRival`); }, [project.data?.title, hidden, onTitle]);
   if (!valid) return <div className="single-page"><Notice error>Invalid project link.</Notice></div>;
-  if (hidden) return <div className="single-page"><Notice>Story hidden from public listings. Uploaded media may still be accessible via storage URLs; the original files have not been deleted.</Notice><button className="button-outline" type="button" onClick={() => navigate("/")}>Back to Discover</button></div>;
+  if (hidden) return <div className="single-page"><Notice>{!hideCleanup?.enabled ? "Story hidden from public listings. Private-media cleanup is not enabled yet; older direct storage links may still work." : hideCleanup.pending ? "Story hidden. New playback requests are blocked; physical media deletion is pending and will be retried." : hideCleanup.retainedShared ? "Story hidden. Its video remains stored because another public story still uses it." : hideCleanup.deleted ? "Story hidden. Unshared original media was deleted." : "Story hidden. No unshared media required deletion."}</Notice><button className="button-outline" type="button" onClick={() => navigate("/")}>Back to Discover</button></div>;
   if (project.isLoading) return <div className="single-page"><Notice>Loading story…</Notice></div>;
   if (project.isError || !project.data) return <div className="single-page"><Notice error>Couldn’t load this story. Please try again in a moment.</Notice><button className="button-outline" type="button" onClick={() => navigate("/")}>Back to Discover</button></div>;
   const p = project.data;
@@ -252,8 +303,8 @@ export function ProjectDetail({ id: rawId, auth, navigate, onTitle }: { id: stri
     catch (error) { setStatus(message(error)); }
   }
   async function hideStory() {
-    if (!window.confirm("Hide this story from public listings? Uploaded media may still be accessible via storage URLs, and the original files will not be deleted.")) return;
-    try { await hide.mutateAsync({ id }); setHidden(true); void utils.network.projects.list.invalidate(); void utils.network.challenges.entries.invalidate(); }
+    if (!window.confirm("Hide this story from public listings? Older direct storage links may remain accessible; the app will not claim that original files were deleted until private-media cleanup is enabled.")) return;
+    try { const result = await hide.mutateAsync({ id }); setHideCleanup(result.cleanup); setHidden(true); void utils.network.projects.list.invalidate(); void utils.network.challenges.entries.invalidate(); }
     catch (error) { setStatus(message(error)); }
   }
   return <div className="single-page"><button className="back-link" type="button" onClick={() => navigate("/")}><ArrowLeft size={16} /> Back to Discover</button><div className="page-heading detail-heading"><p className="eyebrow"><span className="orange-dot" /> {p.profession} · {p.workType === "client" ? "CLIENT WORK" : "PRACTICE"}</p><h1>{p.title}<span className="orange">.</span></h1><p className="page-deck">By {p.author.displayName}{author.data?.location ? ` · ${author.data.location}` : ""}</p>{author.data?.openToWork && <p className="availability-badge">OPEN TO WORK</p>}</div><StoryPlayer clips={p.clips.map(clip => ({ stage: clip.stage, url: clip.url, start: clip.start, end: clip.end, caption: clip.caption }))} /><AuthenticityDisclosure creatorAuthenticityAttested={p.creatorAuthenticityAttested} /><section className="story-context"><p className="eyebrow">THE STORY BEHIND THE WORK</p><p>{p.description}</p>{author.data?.bio && <><p className="eyebrow">ABOUT THE MAKER</p><p>{author.data.bio}</p></>}</section><div className="network-actions"><SocialShare title={p.title} url={link("project", id)} label="Share story" />{p.challengeId && <button className="button-outline" type="button" onClick={() => navigate(`/challenge/${p.challengeId}`)}>View challenge</button>}{auth.userId === p.userId && <button className="button-outline" type="button" disabled={hide.isPending} onClick={() => void hideStory()}>{hide.isPending ? "Hiding…" : "Hide story"}</button>}<button className="button-outline" type="button" onClick={() => { if (!auth.isAuthenticated) { if (auth.error) auth.onRetry(); else auth.onSignIn(); return; } setReporting(!reporting); }}><Flag size={16} /> Report suspected fabricated or misleading work</button></div><p className="field-note">Cuts and captions can leave out context. Footage edited before upload can’t be verified. Sharing a link is not direct video publishing.</p>{reporting && <form className="network-form report-form" onSubmit={e => void submitReport(e)}><Field label="Reason *"><input required maxLength={200} placeholder="e.g. suspected fabricated or misleading work" value={reason} onChange={e => setReason(e.target.value)} /></Field><Field label="Details (optional)"><textarea maxLength={2000} rows={3} value={details} onChange={e => setDetails(e.target.value)} /></Field><button className="button-dark" type="submit" disabled={report.isPending}>{report.isPending ? "Sending…" : "Send report"}</button></form>}{status && <p className="field-note" role="status">{status}</p>}</div>;

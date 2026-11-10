@@ -1,12 +1,17 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import type { AnyMySqlColumn, MySqlTable } from "drizzle-orm/mysql-core";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { challenges, challengeVotes, profiles, projectClips, projects, reports, resumes, uploadBudgetLock, uploads } from "../drizzle/schema";
+import { challenges, challengeVotes, mediaDeletionQueue, profiles, projectClips, projects, reports, resumes, uploadBudgetLock, uploads } from "../drizzle/schema";
 import { getDb } from "./db";
-import { storagePut } from "./storage";
+import { uploadPrivateVideo } from "./supabaseMediaStorage";
+import { getPrivateTusProgress, MAX_TUS_FILE_BYTES, SUPABASE_TUS_CHUNK_BYTES } from "./supabaseTus";
+import { enqueuePrivateMediaDeletion, processPrivateMediaDeletionQueue } from "./privateMediaDeletion";
+import { PRIVATE_MEDIA_STORAGE_IMPLEMENTED } from "../shared/uploadPaths";
+import { mediaTypes, matchesMediaSignature, type MediaType } from "./mediaValidation";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
+export { matchesMediaSignature } from "./mediaValidation";
 
 // Example IDs identify prompt templates, not database challenge IDs. A signed-in
 // member may explicitly create a real, labeled challenge from a template. There are
@@ -18,10 +23,10 @@ const EXAMPLE_CHALLENGES = [
 
 const id = z.number().int().positive().max(2147483647);
 const filename = z.string().trim().min(1).max(180).refine(value => !/[\\/\x00-\x1f\x7f]/.test(value) && value !== "." && value !== "..", "Use a filename without path separators or control characters");
-const mediaTypes = ["video/mp4", "video/webm", "video/quicktime"] as const;
-type MediaType = typeof mediaTypes[number];
 const mediaExtensions: Record<MediaType, string> = { "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov" };
-const MEDIA_LIMIT = 20 * 1024 * 1024;
+const uploadIdSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+const privateUploadKey = (userId: number, uploadId: string, extension: string) => `uploads/${userId}/${uploadId}.${extension}`;
+const STANDARD_UPLOAD_LIMIT = 6 * 1024 * 1024;
 const PROJECT_UPLOAD_BUDGET = 100 * 1024 * 1024;
 const USER_UPLOAD_BUDGET = 40 * 1024 * 1024;
 const RESUME_LIMIT = 2 * 1024 * 1024;
@@ -50,19 +55,6 @@ function decodeBase64(value: string, maxBytes: number): Buffer {
     throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid or oversized base64 data" });
   }
   return bytes;
-}
-
-function matchesMediaSignature(bytes: Buffer, mimeType: MediaType): boolean {
-  if (mimeType === "video/webm") return bytes.length >= 8 && bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])) && bytes.subarray(0, Math.min(bytes.length, 4096)).includes(Buffer.from("webm"));
-  if (bytes.length < 16 || bytes.toString("ascii", 4, 8) !== "ftyp") return false;
-  const boxSize = bytes.readUInt32BE(0);
-  if (boxSize < 16 || boxSize > bytes.length || boxSize > 4096 || (boxSize - 16) % 4 !== 0) return false;
-  // HEIF/AVIF images also have an ftyp box; reject their brands even if labeled video.
-  const imageBrands = new Set(["avif", "avis", "heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1"]);
-  if (imageBrands.has(bytes.toString("ascii", 8, 12))) return false;
-  for (let offset = 16; offset < boxSize; offset += 4) if (imageBrands.has(bytes.toString("ascii", offset, offset + 4))) return false;
-  // These lightweight signatures are not a full codec/playability validation.
-  return true;
 }
 
 async function requireChallenge(challengeId: number) {
@@ -135,7 +127,7 @@ async function checkSingleton(tx: QuotaTx, table: MySqlTable, owner: AnyMySqlCol
 // first consistent read in the transaction, AFTER acquiring the lock, so under
 // MySQL REPEATABLE READ it sees the previous lock holder's committed reservation.
 // All rows count, including legacy, reserved, failed, and completed uploads.
-async function reserveUpload(userId: number, key: string, mimeType: MediaType, byteLength: number) {
+async function reserveUpload(userId: number, uploadId: string, key: string, mimeType: MediaType, byteLength: number) {
   try {
     const db = await requireDb();
     await db.transaction(async tx => {
@@ -153,22 +145,13 @@ async function reserveUpload(userId: number, key: string, mimeType: MediaType, b
       checkCount({ total: totals.count, account: totals.userCount }, QUOTAS.uploads, "upload count");
       if (totals.total + byteLength > PROJECT_UPLOAD_BUDGET) throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Project upload capacity reached; no file was uploaded" });
       if (totals.userTotal + byteLength > USER_UPLOAD_BUDGET) throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Account upload capacity reached; no file was uploaded" });
-      await tx.insert(uploads).values({ userId, storageKey: key, mimeType, byteLength, status: "reserved" });
+      await tx.insert(uploads).values({ userId, uploadId, storageKey: key, mimeType, byteLength, status: "reserved" });
     });
     return db;
   } catch (error) {
     if (error instanceof TRPCError) throw error;
     throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Upload budget unavailable; no file was uploaded", cause: error });
   }
-}
-
-// storagePut appends an eight-hex-character suffix before the extension.
-function isStoredKeyForReservation(reservedKey: string, storedKey: string): boolean {
-  const dot = reservedKey.lastIndexOf(".");
-  const prefix = `${reservedKey.slice(0, dot)}_`;
-  const suffix = reservedKey.slice(dot);
-  return storedKey.startsWith(prefix) && storedKey.endsWith(suffix)
-    && /^[0-9a-f]{8}$/.test(storedKey.slice(prefix.length, -suffix.length));
 }
 
 function privateResponse(res: { setHeader: (name: string, value: string) => unknown }) {
@@ -194,7 +177,7 @@ const profileInput = z.object({
 }).strict();
 const clipInput = z.object({
   stage: z.enum(["before", "process", "after"]),
-  storageKey: z.string().min(1).max(180),
+  uploadId: uploadIdSchema,
   start: z.number().finite().min(0).max(86400),
   end: z.number().finite().positive().max(86400),
   caption: z.string().trim().max(500),
@@ -218,7 +201,7 @@ const publishInput = z.object({
 function publishFingerprint(input: z.infer<typeof publishInput>): string {
   const canonical = [1, input.expectedUserId, input.title, input.description,
     input.profession, input.workType, input.challengeId ?? null,
-    input.clips.map(clip => [clip.stage, clip.storageKey, clip.start, clip.end, clip.caption]),
+    input.clips.map(clip => [clip.stage, clip.uploadId, clip.start, clip.end, clip.caption]),
     input.rightsConsent, input.truthfulWork, input.authenticityAttestation];
   return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
 }
@@ -251,7 +234,7 @@ async function readProjects(input: { limit: number; cursor?: number; userId?: nu
   const page = rows.slice(0, input.limit);
   const ids = page.map(row => row.id);
   const clips = ids.length ? await db.select({
-    projectId: projectClips.projectId, stage: projectClips.stage, storageKey: projectClips.storageKey,
+    id: projectClips.id, projectId: projectClips.projectId, stage: projectClips.stage, storageKey: projectClips.storageKey,
     start: projectClips.start, end: projectClips.end, caption: projectClips.caption,
     position: projectClips.position, mimeType: uploads.mimeType,
   }).from(projectClips).innerJoin(uploads, eq(projectClips.storageKey, uploads.storageKey))
@@ -260,7 +243,7 @@ async function readProjects(input: { limit: number; cursor?: number; userId?: nu
     ...project,
     creatorAuthenticityAttested: authenticityAttestedAt != null,
     author: { userId: project.userId, displayName: authorName ?? "Member" },
-    clips: clips.filter(clip => clip.projectId === project.id).map(({ projectId: _projectId, position: _position, ...clip }) => ({ ...clip, url: `/manus-storage/${clip.storageKey}` })),
+    clips: clips.filter(clip => clip.projectId === project.id).map(({ projectId: _projectId, position: _position, storageKey: _storageKey, id: clipId, ...clip }) => ({ ...clip, id: clipId, url: `/api/network/media/${project.id}/${clipId}` })),
   }));
   return { items, nextCursor: hasMore ? page[page.length - 1]!.id : null };
 }
@@ -314,30 +297,66 @@ export const networkRouter = router({
     }),
   }),
   clips: router({
-    upload: protectedProcedure.input(z.object({ expectedUserId: id, filename, mimeType: z.enum(mediaTypes), base64: z.string().max(maxBase64Length(MEDIA_LIMIT)) }).strict()).mutation(async ({ ctx, input }) => {
+    upload: protectedProcedure.input(z.object({ expectedUserId: id, filename, mimeType: z.enum(mediaTypes), base64: z.string().max(maxBase64Length(STANDARD_UPLOAD_LIMIT)) }).strict()).mutation(async ({ ctx, input }) => {
       privateResponse(ctx.res);
       if (input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: "Account changed; start again with the current account" });
-      const bytes = decodeBase64(input.base64, MEDIA_LIMIT);
+      const bytes = decodeBase64(input.base64, STANDARD_UPLOAD_LIMIT);
       if (!matchesMediaSignature(bytes, input.mimeType)) throw new TRPCError({ code: "BAD_REQUEST", message: "File content does not match the declared media type" });
-      const key = `uploads/${ctx.user.id}/${randomUUID()}.${mediaExtensions[input.mimeType]}`;
+      const uploadId = randomUUID();
+      const key = privateUploadKey(ctx.user.id, uploadId, mediaExtensions[input.mimeType]);
       // Commit the owned reservation before even requesting a storage PUT URL.
-      const db = await reserveUpload(ctx.user.id, key, input.mimeType, bytes.length);
-      let stored: Awaited<ReturnType<typeof storagePut>>;
+      const db = await reserveUpload(ctx.user.id, uploadId, key, input.mimeType, bytes.length);
       try {
-        stored = await storagePut(key, bytes, input.mimeType);
+        await uploadPrivateVideo(key, bytes, input.mimeType);
       } catch (error) {
         // The PUT may have succeeded despite an error; never release the reservation.
         throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Upload failed; its reserved capacity remains held", cause: error });
       }
       try {
-        if (!isStoredKeyForReservation(key, stored.key)) throw new Error("Unexpected storage key");
-        const [result] = await db.update(uploads).set({ storageKey: stored.key, status: "completed" }).where(and(eq(uploads.userId, ctx.user.id), eq(uploads.storageKey, key), eq(uploads.status, "reserved")));
+        const [result] = await db.update(uploads).set({ status: "completed" }).where(and(eq(uploads.userId, ctx.user.id), eq(uploads.storageKey, key), eq(uploads.status, "reserved")));
         if (result.affectedRows !== 1) throw new Error("Reservation not found");
       } catch (error) {
         // The object may exist, but cannot be published until its completion is recorded.
         throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Upload could not be confirmed; its reserved capacity remains held", cause: error });
       }
-      return { key: stored.key, url: stored.url, mimeType: input.mimeType, byteLength: bytes.length };
+      return { uploadId, mimeType: input.mimeType, byteLength: bytes.length };
+    }),
+    reserve: protectedProcedure.input(z.object({ expectedUserId: id, filename, mimeType: z.enum(mediaTypes), byteLength: z.number().int().min(SUPABASE_TUS_CHUNK_BYTES + 1).max(MAX_TUS_FILE_BYTES) }).strict()).mutation(async ({ ctx, input }) => {
+      privateResponse(ctx.res);
+      if (input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: "Account changed; start again with the current account" });
+      const uploadId = randomUUID();
+      const key = privateUploadKey(ctx.user.id, uploadId, mediaExtensions[input.mimeType]);
+      await reserveUpload(ctx.user.id, uploadId, key, input.mimeType, input.byteLength);
+      return { uploadId, mimeType: input.mimeType, byteLength: input.byteLength, chunkSize: SUPABASE_TUS_CHUNK_BYTES };
+    }),
+    resume: protectedProcedure.input(z.object({ expectedUserId: id, uploadId: uploadIdSchema, byteLength: z.number().int().min(1).max(MAX_TUS_FILE_BYTES), mimeType: z.enum(mediaTypes) }).strict()).query(async ({ ctx, input }) => {
+      privateResponse(ctx.res);
+      if (input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: "Account changed; reopen the upload with the current account" });
+      const db = await requireDb();
+      const [row] = await db.select({ uploadId: uploads.uploadId, byteLength: uploads.byteLength, mimeType: uploads.mimeType, status: uploads.status, tusSessionUrl: uploads.tusSessionUrl })
+        .from(uploads).where(and(eq(uploads.userId, ctx.user.id), eq(uploads.uploadId, input.uploadId))).limit(1);
+      if (!row || row.byteLength !== input.byteLength || row.mimeType !== input.mimeType) throw new TRPCError({ code: "NOT_FOUND", message: "Resumable upload not found" });
+      if (row.status === "completed") return { uploadId: input.uploadId, completed: true as const };
+      if (row.status !== "reserved" || !row.tusSessionUrl) throw new TRPCError({ code: "CONFLICT", message: "Resumable upload is not available" });
+      return { uploadId: input.uploadId, completed: false as const };
+    }),
+    complete: protectedProcedure.input(z.object({ expectedUserId: id, uploadId: uploadIdSchema }).strict()).mutation(async ({ ctx, input }) => {
+      privateResponse(ctx.res);
+      if (input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: "Account changed; reopen the upload with the current account" });
+      const db = await requireDb();
+      const [row] = await db.select({ byteLength: uploads.byteLength, status: uploads.status, tusSessionUrl: uploads.tusSessionUrl, tusSignatureVerified: uploads.tusSignatureVerified, tusFirstChunkSha256: uploads.tusFirstChunkSha256 })
+        .from(uploads).where(and(eq(uploads.userId, ctx.user.id), eq(uploads.uploadId, input.uploadId))).limit(1);
+      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Upload not found" });
+      if (row.status === "completed") return { uploadId: input.uploadId, completed: true as const };
+      if (row.status !== "reserved" || !row.tusSessionUrl || !row.tusSignatureVerified || !row.tusFirstChunkSha256) throw new TRPCError({ code: "CONFLICT", message: "Upload is not complete" });
+      let progress: { offset: number; length: number };
+      try { progress = await getPrivateTusProgress(row.tusSessionUrl); }
+      catch { throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Upload completion could not be confirmed" }); }
+      if (progress.length !== row.byteLength || progress.offset !== row.byteLength) throw new TRPCError({ code: "CONFLICT", message: "Upload is not complete" });
+      const [updated] = await db.update(uploads).set({ status: "completed", tusSessionUrl: null })
+        .where(and(eq(uploads.userId, ctx.user.id), eq(uploads.uploadId, input.uploadId), eq(uploads.status, "reserved"), eq(uploads.tusSignatureVerified, true)));
+      if (updated?.affectedRows !== 1) throw new TRPCError({ code: "CONFLICT", message: "Upload completion could not be confirmed" });
+      return { uploadId: input.uploadId, completed: true as const };
     }),
   }),
   projects: router({
@@ -345,8 +364,8 @@ export const networkRouter = router({
       privateResponse(ctx.res);
       if (input.expectedUserId !== ctx.user.id) throw new TRPCError({ code: "FORBIDDEN", message: "Account changed; start again with the current account" });
       const db = await requireDb();
-      const keys = [...new Set(input.clips.map(clip => clip.storageKey))];
-      if (keys.some(key => !key.startsWith(`uploads/${ctx.user.id}/`) || key.includes(".."))) throw new TRPCError({ code: "FORBIDDEN", message: "A clip is not an owned upload" });
+      const uploadIds = [...new Set(input.clips.map(clip => clip.uploadId))];
+      const candidates = uploadIds.flatMap(uploadId => Object.values(mediaExtensions).map(extension => ({ uploadId, storageKey: privateUploadKey(ctx.user.id, uploadId, extension) })));
       const fingerprint = publishFingerprint(input);
       return quotaTransaction(db, async tx => {
         // A current read also synchronizes with hide operations on this row.
@@ -363,8 +382,12 @@ export const networkRouter = router({
           const [challenge] = await tx.select({ id: challenges.id }).from(challenges).where(and(eq(challenges.id, input.challengeId), eq(challenges.visibility, "public"))).limit(1);
           if (!challenge) throw new TRPCError({ code: "NOT_FOUND", message: "Challenge not found" });
         }
-        const owned = await tx.select({ key: uploads.storageKey }).from(uploads).where(and(eq(uploads.userId, ctx.user.id), inArray(uploads.storageKey, keys), eq(uploads.status, "completed"), inArray(uploads.mimeType, mediaTypes)));
-        if (owned.length !== keys.length) throw new TRPCError({ code: "FORBIDDEN", message: "A clip is not a completed owned video upload" });
+        const owned = await tx.select({ key: uploads.storageKey }).from(uploads).where(and(eq(uploads.userId, ctx.user.id), inArray(uploads.storageKey, candidates.map(candidate => candidate.storageKey)), eq(uploads.status, "completed"), inArray(uploads.mimeType, mediaTypes)));
+        const ownedKeys = new Set(owned.map(row => row.key));
+        const matches = candidates.filter(candidate => ownedKeys.has(candidate.storageKey));
+        const storageKeyByUploadId = new Map(matches.map(candidate => [candidate.uploadId, candidate.storageKey]));
+        if (matches.length !== uploadIds.length || storageKeyByUploadId.size !== uploadIds.length) throw new TRPCError({ code: "FORBIDDEN", message: "A clip is not a completed owned video upload" });
+        const keys = [...storageKeyByUploadId.values()];
         if (input.challengeId != null) {
           // All publish writers must take the singleton lock before this read.
           // Hidden entries do not block re-entry, but still count toward quotas.
@@ -390,7 +413,7 @@ export const networkRouter = router({
         const [result] = await tx.insert(projects).values({ userId: ctx.user.id, title: input.title, description: input.description, profession: input.profession, workType: input.workType, challengeId: input.challengeId ?? null, rightsAttestedAt: now, truthfulAttestedAt: now, authenticityAttestedAt: now, publishKey: input.idempotencyKey, publishFingerprint: fingerprint });
         const newId = result.insertId;
         if (!Number.isSafeInteger(newId) || newId <= 0) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Publication could not be confirmed" });
-        await tx.insert(projectClips).values(input.clips.map((clip, position) => ({ ...clip, projectId: newId, position })));
+        await tx.insert(projectClips).values(input.clips.map((clip, position) => ({ stage: clip.stage, storageKey: storageKeyByUploadId.get(clip.uploadId)!, start: clip.start, end: clip.end, caption: clip.caption, projectId: newId, position })));
         return { id: newId };
       });
     }),
@@ -405,9 +428,34 @@ export const networkRouter = router({
     }),
     hide: protectedProcedure.input(z.object({ id }).strict()).mutation(async ({ ctx, input }) => {
       const db = await requireDb();
+      if (PRIVATE_MEDIA_STORAGE_IMPLEMENTED) {
+        const outcome = await quotaTransaction(db, async tx => {
+          const [result] = await tx.update(projects).set({ visibility: "hidden" }).where(and(eq(projects.id, input.id), eq(projects.userId, ctx.user.id), eq(projects.visibility, "public")));
+          if (!result?.affectedRows) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+          const linked = await tx.select({ storageKey: projectClips.storageKey }).from(projectClips).where(eq(projectClips.projectId, input.id));
+          const keys = [...new Set(linked.map(row => row.storageKey))];
+          const queued: string[] = [];
+          let retainedShared = 0;
+          for (const storageKey of keys) {
+            const [publicUse] = await tx.select({ id: projects.id })
+              .from(projectClips)
+              .innerJoin(projects, eq(projects.id, projectClips.projectId))
+              .where(and(eq(projectClips.storageKey, storageKey), eq(projects.visibility, "public"), ne(projects.id, input.id)))
+              .limit(1);
+            if (publicUse) { retainedShared++; continue; }
+            if (await enqueuePrivateMediaDeletion(tx, storageKey)) queued.push(storageKey);
+          }
+          return { queued, retainedShared };
+        });
+        await processPrivateMediaDeletionQueue();
+        const pending = outcome.queued.length
+          ? await db.select({ storageKey: mediaDeletionQueue.storageKey }).from(mediaDeletionQueue).where(inArray(mediaDeletionQueue.storageKey, outcome.queued))
+          : [];
+        return { success: true as const, cleanup: { enabled: true as const, deleted: outcome.queued.length - pending.length, pending: pending.length, retainedShared: outcome.retainedShared } };
+      }
       const [result] = await db.update(projects).set({ visibility: "hidden" }).where(and(eq(projects.id, input.id), eq(projects.userId, ctx.user.id), eq(projects.visibility, "public")));
       if (!result.affectedRows) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
-      return { success: true as const, originalFilesDeleted: false as const };
+      return { success: true as const, cleanup: { enabled: false as const, deleted: 0, pending: 0, retainedShared: 0 } };
     }),
   }),
   challenges: router({

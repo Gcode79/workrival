@@ -1,4 +1,4 @@
-import { bigint, boolean, char, double, index, int, mediumtext, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
+import { bigint, boolean, char, double, foreignKey, index, int, mediumtext, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
 
 /** Core user table backing the existing Manus OAuth flow. */
 export const users = mysqlTable("users", {
@@ -49,12 +49,69 @@ export const resumes = mysqlTable("network_resumes", {
 export const uploads = mysqlTable("network_uploads", {
   id: int("id").autoincrement().primaryKey(),
   userId: int("userId").notNull().references(() => users.id),
+  // Public clients receive only this opaque UUID, never the storage key.
+  uploadId: varchar("uploadId", { length: 36 }),
   storageKey: varchar("storageKey", { length: 180 }).notNull(),
   mimeType: varchar("mimeType", { length: 80 }).notNull(),
   byteLength: int("byteLength").notNull(),
-  status: mysqlEnum("status", ["reserved", "completed"]).notNull().default("reserved"),
+  status: mysqlEnum("status", ["reserved", "completed", "deleting", "deleted"]).notNull().default("reserved"),
+  // Provider session URLs are server-only capabilities and must not be returned
+  // from any query or mutation response.
+  tusSessionUrl: text("tusSessionUrl"),
+  tusSignatureVerified: boolean("tusSignatureVerified").notNull().default(false),
+  tusFirstChunkSha256: char("tusFirstChunkSha256", { length: 64 }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-}, table => [uniqueIndex("network_upload_storage_key_uq").on(table.storageKey), index("network_upload_user_idx").on(table.userId)]);
+}, table => [uniqueIndex("network_upload_storage_key_uq").on(table.storageKey), uniqueIndex("network_upload_upload_id_uq").on(table.uploadId), index("network_upload_user_idx").on(table.userId)]);
+
+// Rows are inserted transactionally when an upload becomes unreachable from all
+// public stories. The worker leases each row, deletes outside the DB transaction,
+// then marks the upload deleted; failures remain durable and retry with backoff.
+export const mediaDeletionQueue = mysqlTable("network_media_deletion_queue", {
+  storageKey: varchar("storageKey", { length: 180 }).primaryKey(),
+  attempts: int("attempts").notNull().default(0),
+  nextAttemptAt: timestamp("nextAttemptAt").notNull().defaultNow(),
+  leaseUntil: timestamp("leaseUntil"),
+  lastError: varchar("lastError", { length: 80 }),
+  createdAt: timestamp("createdAt").notNull().defaultNow(),
+}, table => [
+  index("network_media_deletion_due_idx").on(table.nextAttemptAt),
+  foreignKey({ columns: [table.storageKey], foreignColumns: [uploads.storageKey], name: "network_media_delete_upload_fk" }),
+]);
+
+export const socialProvider = ["instagram", "facebook", "tiktok", "youtube"] as const;
+
+// OAuth access and refresh tokens are envelope-encrypted by application code.
+// Never select credentialCiphertext into browser-facing responses.
+export const socialConnections = mysqlTable("network_social_connections", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("userId").notNull().references(() => users.id),
+  provider: mysqlEnum("provider", socialProvider).notNull(),
+  providerAccountId: varchar("providerAccountId", { length: 255 }).notNull(),
+  displayName: varchar("displayName", { length: 255 }).notNull(),
+  scopes: varchar("scopes", { length: 1000 }).notNull(),
+  credentialCiphertext: mediumtext("credentialCiphertext").notNull(),
+  accessTokenExpiresAt: timestamp("accessTokenExpiresAt"),
+  refreshTokenExpiresAt: timestamp("refreshTokenExpiresAt"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+}, table => [
+  uniqueIndex("network_social_user_provider_uq").on(table.userId, table.provider),
+  uniqueIndex("network_social_provider_account_uq").on(table.provider, table.providerAccountId),
+]);
+
+// Only the one-way hash of random OAuth state is persisted. It is bound to one
+// member/provider, short-lived, and consumed atomically by the callback.
+export const socialOAuthStates = mysqlTable("network_social_oauth_states", {
+  stateHash: char("stateHash", { length: 64 }).primaryKey(),
+  userId: int("userId").notNull().references(() => users.id),
+  sessionHash: char("sessionHash", { length: 64 }).notNull(),
+  provider: mysqlEnum("provider", socialProvider).notNull(),
+  pkceVerifierCiphertext: mediumtext("pkceVerifierCiphertext"),
+  expiresAt: timestamp("expiresAt").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+}, table => [
+  index("network_social_oauth_expiry_idx").on(table.expiresAt),
+]);
 
 // Singleton row 1 is seeded by migration and locked for every quota reservation.
 // Missing row/table must fail closed, never be recreated by request handlers.

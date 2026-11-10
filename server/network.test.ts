@@ -23,15 +23,20 @@ const state = vi.hoisted(() => ({
   transactionError: null as any,
   put: vi.fn(),
 }));
-const composer = vi.hoisted(() => ({ submit: null as null | ((draft: any) => Promise<void>), upload: vi.fn(), publish: vi.fn(), invalidate: vi.fn() }));
+const composer = vi.hoisted(() => ({ submit: null as null | ((draft: any) => Promise<void>), upload: vi.fn(), reserve: vi.fn(), resume: vi.fn(), complete: vi.fn(), publish: vi.fn(), invalidate: vi.fn() }));
 vi.mock("@/_core/hooks/useAuth", () => ({ useAuth: () => ({}) }));
 vi.mock("@/lib/trpc", () => ({ trpc: {
   useUtils: () => ({ network: { projects: { list: { invalidate: composer.invalidate } }, challenges: { entries: { invalidate: composer.invalidate } } } }),
-  network: { clips: { upload: { useMutation: () => ({ mutateAsync: composer.upload }) } }, projects: { publish: { useMutation: () => ({ mutateAsync: composer.publish }) } } },
+  network: { clips: {
+    upload: { useMutation: () => ({ mutateAsync: composer.upload }) },
+    reserve: { useMutation: () => ({ mutateAsync: composer.reserve }) },
+    resume: { fetch: composer.resume },
+    complete: { useMutation: () => ({ mutateAsync: composer.complete }) },
+  }, projects: { publish: { useMutation: () => ({ mutateAsync: composer.publish }) } } },
 } }));
 vi.mock("../client/src/components/StoryEditor", () => ({ default: (props: { onPublish: (draft: any) => Promise<void> }) => { composer.submit = props.onPublish; return null; } }));
 vi.mock("./db", () => ({ getDb: async () => state.db }));
-vi.mock("./storage", () => ({ storagePut: state.put }));
+vi.mock("./supabaseMediaStorage", () => ({ uploadPrivateVideo: state.put }));
 import { appRouter } from "./routers";
 
 function makeDb() {
@@ -74,7 +79,9 @@ function context(userId: number | null = 7): TrpcContext {
 }
 const dialect = new MySqlDialect();
 function where(index: number) { return dialect.sqlToQuery(state.conditions[index]); }
-const clip = { stage: "before" as const, storageKey: "uploads/7/known.mp4", start: 0, end: 1, caption: "" };
+const uploadId = "00000000-0000-4000-8000-000000000001";
+const storedKey = (userId: number, id = uploadId, extension = "mp4") => `uploads/${userId}/${id}.${extension}`;
+const clip = { stage: "before" as const, uploadId, start: 0, end: 1, caption: "" };
 const keyFor = (n: number) => n.toString(16).padStart(32, "0");
 const project = { expectedUserId: 7, idempotencyKey: keyFor(1), title: "A work story", description: "Details", profession: "Carpentry", workType: "practice" as const, rightsConsent: true as const, truthfulWork: true as const, authenticityAttestation: true as const, clips: [clip] };
 const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(4), Buffer.from("isommp42")]);
@@ -262,8 +269,6 @@ beforeEach(() => {
   state.transactionError = null;
   state.put.mockReset().mockImplementation(async (key: string) => {
     state.events.push("put");
-    const storedKey = key.replace(/(\.[^.]+)$/, "_1234abcd$1");
-    return { key: storedKey, url: `/manus-storage/${storedKey}` };
   });
   state.db = makeDb();
 });
@@ -275,6 +280,16 @@ describe("network security and contracts", () => {
     expect(await caller.network.projects.list({ limit: 20, direction: "forward" })).toEqual({ items: [], nextCursor: null });
     expect(await caller.network.challenges.list({ limit: 20, direction: "forward" })).toEqual({ items: [], nextCursor: null });
     expect(await caller.network.challenges.entries({ challengeId: 1, limit: 20, direction: "forward" })).toEqual({ items: [], nextCursor: null });
+  });
+
+  it("does not expose private object keys in public story responses", async () => {
+    state.results.push(
+      [{ id: 12, userId: 7, title: "Story", description: "Work", profession: "Carpentry", workType: "practice", challengeId: null, createdAt: new Date(), authorName: "Member", authenticityAttestedAt: new Date() }],
+      [{ id: 34, projectId: 12, stage: "after", storageKey: "uploads/7/123e4567-e89b-12d3-a456-426614174000.mp4", start: 0, end: 1, caption: "", position: 0, mimeType: "video/mp4" }],
+    );
+    const result = await appRouter.createCaller(context(null)).network.projects.list({ limit: 20 });
+    expect(result.items[0]?.clips[0]).toMatchObject({ id: 34, url: "/api/network/media/12/34" });
+    expect(result.items[0]?.clips[0]).not.toHaveProperty("storageKey");
   });
 
   it("shows a retry message instead of exposing raw validation details in feed errors", () => {
@@ -355,11 +370,12 @@ describe("network security and contracts", () => {
     expect(ctx.res.setHeader).toHaveBeenCalledWith("Cache-Control", "private, no-store");
     expect(dialect.sqlToQuery(state.projections[1].total).sql).not.toContain("status");
     expect(dialect.sqlToQuery(state.projections[1].userTotal).params).toContain(7);
-    expect(result.key).toMatch(/^uploads\/7\/[a-f0-9-]+_1234abcd\.mp4$/);
-    expect(result.url).toBe(`/manus-storage/${result.key}`);
+    expect(result.uploadId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(result).not.toHaveProperty("key");
+    expect(JSON.stringify(result)).not.toContain("uploads/");
     expect(state.inserted[0]).toMatchObject({ table: uploads, values: { userId: 7, mimeType: "video/mp4", byteLength: mp4.length, status: "reserved" } });
-    expect(state.inserted[0].values.storageKey).not.toBe(result.key);
-    expect(state.updated[0].values).toEqual({ storageKey: result.key, status: "completed" });
+    expect(state.inserted[0].values.storageKey).toBe(storedKey(7, result.uploadId));
+    expect(state.updated[0].values).toEqual({ status: "completed" });
     expect(dialect.sqlToQuery(state.updated[0].condition).params).toEqual(expect.arrayContaining([7, state.inserted[0].values.storageKey, "reserved"]));
   });
 
@@ -409,14 +425,6 @@ describe("network security and contracts", () => {
     expect(state.deleted).toHaveLength(0);
   });
 
-  it("does not complete a reservation when the storage helper returns an unexpected key", async () => {
-    state.results.push([{ id: 1 }], totals());
-    state.put.mockResolvedValueOnce({ key: "uploads/8/other.mp4", url: "/manus-storage/uploads/8/other.mp4" });
-    await expect(appRouter.createCaller(context()).network.clips.upload(video)).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
-    expect(state.updated).toHaveLength(0);
-    expect(state.deleted).toHaveLength(0);
-  });
-
   it.each(["account", "project"])("serializes concurrent %s quota reservations", async scope => {
     const mb = 1024 * 1024;
     const initial = scope === "account"
@@ -447,29 +455,32 @@ describe("network security and contracts", () => {
   });
 
   it("rejects persisted incomplete video and completed legacy image rows at publish", async () => {
+    const pendingId = "00000000-0000-4000-8000-000000000002";
+    const imageId = "00000000-0000-4000-8000-000000000003";
     const fake = reservationDb([
-      { userId: 7, storageKey: "uploads/7/pending.mp4", mimeType: "video/mp4", byteLength: 12, status: "reserved" },
-      { userId: 7, storageKey: "uploads/7/legacy.png", mimeType: "image/png", byteLength: 8, status: "completed" },
+      { userId: 7, storageKey: storedKey(7, pendingId), mimeType: "video/mp4", byteLength: 12, status: "reserved" },
+      { userId: 7, storageKey: storedKey(7, imageId, "png"), mimeType: "image/png", byteLength: 8, status: "completed" },
     ]);
     state.db = fake.db;
     const caller = appRouter.createCaller(context());
-    await expect(caller.network.projects.publish({ ...project, clips: [{ ...clip, storageKey: "uploads/7/pending.mp4" }] })).rejects.toMatchObject({ code: "FORBIDDEN" });
-    await expect(caller.network.projects.publish({ ...project, clips: [{ ...clip, storageKey: "uploads/7/legacy.png" }] })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(caller.network.projects.publish({ ...project, clips: [{ ...clip, uploadId: pendingId }] })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(caller.network.projects.publish({ ...project, clips: [{ ...clip, uploadId: imageId }] })).rejects.toMatchObject({ code: "FORBIDDEN" });
   });
 
   it("requires completed owned video uploads, not merely a user-looking path or pending reservation", async () => {
     const caller = appRouter.createCaller(context());
-    await expect(caller.network.projects.publish({ ...project, clips: [{ ...clip, storageKey: "uploads/8/other.mp4" }] })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    state.results.push([{ id: 1 }], [], []);
+    await expect(caller.network.projects.publish({ ...project, clips: [{ ...clip, uploadId: "00000000-0000-4000-8000-000000000004" }] })).rejects.toMatchObject({ code: "FORBIDDEN" });
     state.results.push([{ id: 1 }], [], []);
     await expect(caller.network.projects.publish(project)).rejects.toMatchObject({ code: "FORBIDDEN" });
-    const predicate = where(2);
+    const predicate = where(5);
     expect(predicate.sql).toContain("status");
     expect(predicate.sql).toContain("mimeType");
-    expect(predicate.params).toEqual(expect.arrayContaining([7, clip.storageKey, "completed", "video/mp4", "video/webm", "video/quicktime"]));
+    expect(predicate.params).toEqual(expect.arrayContaining([7, storedKey(7), "completed", "video/mp4", "video/webm", "video/quicktime"]));
     expect(predicate.params).not.toContain("image/png");
     expect(state.inserted).toHaveLength(0);
     state.events = [];
-    state.results.push([{ id: 1 }], [], [{ key: clip.storageKey }], counts(), counts(), []);
+    state.results.push([{ id: 1 }], [], [{ key: storedKey(7) }], counts(), counts(), []);
     expect(await caller.network.projects.publish(project)).toEqual({ id: 17 });
     expect(state.inserted).toHaveLength(2);
     expect(dialect.sqlToQuery(state.projections.at(-1).count).sql.toLowerCase()).toContain("count(distinct");
@@ -481,7 +492,7 @@ describe("network security and contracts", () => {
   });
 
   it("checks the public-entry count for the authenticated account and challenge under the lock and returns conflict", async () => {
-    state.results.push([{ id: 1 }], [], [{ id: 5 }], [{ key: clip.storageKey }], [{ count: 2 }]);
+    state.results.push([{ id: 1 }], [], [{ id: 5 }], [{ key: storedKey(7) }], [{ count: 2 }]);
     await expect(appRouter.createCaller(context()).network.projects.publish({ ...project, challengeId: 5 }))
       .rejects.toMatchObject({ code: "CONFLICT", message: expect.stringContaining("Hide the previous entry") });
     const predicate = where(4);
@@ -497,7 +508,7 @@ describe("network security and contracts", () => {
   it("fails closed when the challenge-entry count is unavailable or malformed", async () => {
     const caller = appRouter.createCaller(context());
     for (const result of [[], [{ count: Number.NaN }], [{ count: -1 }], [{ count: 0.5 }]]) {
-      state.results.push([{ id: 1 }], [], [{ id: 5 }], [{ key: clip.storageKey }], result);
+      state.results.push([{ id: 1 }], [], [{ id: 5 }], [{ key: storedKey(7) }], result);
       await expect(caller.network.projects.publish({ ...project, challengeId: 5 }))
         .rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE", message: "Challenge entry check unavailable" });
     }
@@ -507,7 +518,7 @@ describe("network security and contracts", () => {
   it("serializes simultaneous entries for the same account and challenge in the modeled database", async () => {
     const fake = recordDb([
       [challenges, [{ id: 5, visibility: "public" }]],
-      [uploads, [{ userId: 7, storageKey: clip.storageKey, mimeType: "video/mp4", status: "completed" }]],
+      [uploads, [{ userId: 7, storageKey: storedKey(7), mimeType: "video/mp4", status: "completed" }]],
     ]);
     state.db = fake.db;
     const caller = appRouter.createCaller(context());
@@ -535,14 +546,14 @@ describe("network security and contracts", () => {
   it("permits a new entry after hiding an old one without deleting its uploads or clip rows", async () => {
     const fake = recordDb([
       [challenges, [{ id: 5, visibility: "public" }]],
-      [uploads, [{ userId: 7, storageKey: clip.storageKey, mimeType: "video/mp4", status: "completed" }]],
+      [uploads, [{ userId: 7, storageKey: storedKey(7), mimeType: "video/mp4", status: "completed" }]],
       [projects, [{ id: 11, userId: 7, challengeId: 5, visibility: "public" }]],
-      [projectClips, [{ projectId: 11, storageKey: clip.storageKey }]],
+      [projectClips, [{ projectId: 11, storageKey: storedKey(7) }]],
     ]);
     state.db = fake.db;
     const caller = appRouter.createCaller(context());
     await expect(caller.network.projects.publish({ ...project, challengeId: 5 })).rejects.toMatchObject({ code: "CONFLICT" });
-    await expect(caller.network.projects.hide({ id: 11 })).resolves.toEqual({ success: true, originalFilesDeleted: false });
+    await expect(caller.network.projects.hide({ id: 11 })).resolves.toEqual({ success: true, cleanup: { enabled: false, deleted: 0, pending: 0, retainedShared: 0 } });
     await expect(caller.network.projects.publish({ ...project, challengeId: 5 })).resolves.toHaveProperty("id");
     expect(fake.rows(projects)).toHaveLength(2);
     expect(fake.rows(projects).find(row => row.id === 11)?.visibility).toBe("hidden");
@@ -554,14 +565,14 @@ describe("network security and contracts", () => {
   it("scopes the rule by challenge and account and does not apply it to standalone stories", async () => {
     const fake = recordDb([
       [challenges, [{ id: 5, visibility: "public" }, { id: 6, visibility: "public" }]],
-      [uploads, [7, 8].map(userId => ({ userId, storageKey: `uploads/${userId}/known.mp4`, mimeType: "video/mp4", status: "completed" }))],
+      [uploads, [7, 8].map(userId => ({ userId, storageKey: `${storedKey(userId)}`, mimeType: "video/mp4", status: "completed" }))],
       [projects, [{ id: 11, userId: 7, challengeId: 5, visibility: "public" }, { id: 12, userId: 8, challengeId: 6, visibility: "public" }]],
     ]);
     state.db = fake.db;
     const a = appRouter.createCaller(context(7)).network.projects;
     const b = appRouter.createCaller(context(8)).network.projects;
     await expect(a.publish({ ...project, challengeId: 6 })).resolves.toHaveProperty("id");
-    await expect(b.publish({ ...project, expectedUserId: 8, challengeId: 5, clips: [{ ...clip, storageKey: "uploads/8/known.mp4" }] })).resolves.toHaveProperty("id");
+    await expect(b.publish({ ...project, expectedUserId: 8, challengeId: 5, clips: [{ ...clip }] })).resolves.toHaveProperty("id");
     await expect(a.publish({ ...project, idempotencyKey: keyFor(2) })).resolves.toHaveProperty("id");
     expect(fake.rows(projects)).toHaveLength(5);
     expect(fake.rows(projects).filter(row => row.userId === 7 && row.challengeId === 6)).toHaveLength(1);
@@ -571,7 +582,7 @@ describe("network security and contracts", () => {
   it("still counts hidden entries against the existing project quota", async () => {
     const fake = recordDb([
       [challenges, [{ id: 5, visibility: "public" }]],
-      [uploads, [{ userId: 7, storageKey: clip.storageKey, mimeType: "video/mp4", status: "completed" }]],
+      [uploads, [{ userId: 7, storageKey: storedKey(7), mimeType: "video/mp4", status: "completed" }]],
       [projects, Array.from({ length: 10 }, (_, i) => ({ id: i + 1, userId: 7, challengeId: 5, visibility: "hidden" }))],
     ]);
     state.db = fake.db;
@@ -643,9 +654,9 @@ describe("network security and contracts", () => {
     expect(state.inserted[0].values).not.toHaveProperty("openToWork");
   });
 
-  it("only hides the owner's public project and explicitly does not claim storage deletion", async () => {
+  it("only hides the owner's public project and reports private cleanup as disabled", async () => {
     const result = await appRouter.createCaller(context()).network.projects.hide({ id: 9 });
-    expect(result).toEqual({ success: true, originalFilesDeleted: false });
+    expect(result).toEqual({ success: true, cleanup: { enabled: false, deleted: 0, pending: 0, retainedShared: 0 } });
     const query = dialect.sqlToQuery(state.updated[0].condition);
     expect(query.params).toEqual(expect.arrayContaining([7, 9, "public"]));
   });
@@ -685,7 +696,7 @@ describe("network security and contracts", () => {
     expect(where(3).params).toEqual(expect.arrayContaining([3, 9]));
   });
 
-  it("rejects an account switch before database or storage work, and requires the original user ID", async () => {
+  it("rejects account mismatches before work and binds opaque upload IDs to their owner", async () => {
     const caller = appRouter.createCaller(context(8));
     await expect(caller.network.clips.upload(video)).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining("Account changed") });
     await expect(caller.network.projects.publish(project)).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining("Account changed") });
@@ -695,8 +706,8 @@ describe("network security and contracts", () => {
     await expect(caller.network.projects.publish(oldProject as any)).rejects.toMatchObject({ code: "BAD_REQUEST" });
     await expect(caller.network.clips.upload({ ...video, expectedUserId: 0 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     // Supplying B's ID cannot make A's upload owned by B.
+    state.results.push([{ id: 1 }], [], []);
     await expect(caller.network.projects.publish({ ...project, expectedUserId: 8 })).rejects.toMatchObject({ code: "FORBIDDEN" });
-    expect(state.projections).toHaveLength(0);
     expect(state.put).not.toHaveBeenCalled();
     expect(state.inserted).toHaveLength(0);
   });
@@ -747,7 +758,7 @@ describe("network security and contracts", () => {
       const seed: Array<[any, any[]]> = [[table, initial]];
       if (kind === "report" || kind === "vote") seed.push([projects, [{ id: 900, userId: 9, visibility: "public", challengeId: 5 }]]);
       if (kind === "vote") seed.push([challenges, [{ id: 5, creatorId: 9, visibility: "public" }]]);
-      if (kind === "project") seed.push([uploads, [7, 8].map(userId => ({ userId, storageKey: `uploads/${userId}/known.mp4`, mimeType: "video/mp4", status: "completed" }))]);
+      if (kind === "project") seed.push([uploads, [7, 8].map(userId => ({ userId, storageKey: `${storedKey(userId)}`, mimeType: "video/mp4", status: "completed" }))]);
       const fake = recordDb(seed);
       state.db = fake.db;
       let sequence = 0;
@@ -756,7 +767,7 @@ describe("network security and contracts", () => {
         if (kind === "challenge") return network.challenges.create({ exampleId: 1 });
         if (kind === "report") return network.reports.create({ projectId: 900, reason: "issue" });
         if (kind === "vote") return network.challenges.vote({ challengeId: 5, projectId: 900 });
-        return network.projects.publish({ ...project, idempotencyKey: keyFor(++sequence), expectedUserId: userId, clips: [{ ...clip, storageKey: `uploads/${userId}/known.mp4` }] });
+        return network.projects.publish({ ...project, idempotencyKey: keyFor(++sequence), expectedUserId: userId, clips: [{ ...clip }] });
       };
       const outcomes = await Promise.allSettled([create(7), create(scope === "account" ? 7 : 8)]);
       expect(outcomes.filter(outcome => outcome.status === "fulfilled")).toHaveLength(1);
@@ -770,7 +781,7 @@ describe("network security and contracts", () => {
   });
 
   it("limits reuse to three distinct projects per upload, including hidden projects and simultaneous publishes", async () => {
-    const key = clip.storageKey;
+    const key = storedKey(7);
     const fake = recordDb([
       [uploads, [{ userId: 7, storageKey: key, mimeType: "video/mp4", status: "completed" }]],
       [projects, [{ id: 1, userId: 7, visibility: "hidden" }, { id: 2, userId: 7, visibility: "public" }]],
@@ -790,7 +801,7 @@ describe("network security and contracts", () => {
   });
 
   it("rolls back the project if its clip rows cannot be inserted", async () => {
-    const fake = recordDb([[uploads, [{ userId: 7, storageKey: clip.storageKey, mimeType: "video/mp4", status: "completed" }]]], projectClips);
+    const fake = recordDb([[uploads, [{ userId: 7, storageKey: storedKey(7), mimeType: "video/mp4", status: "completed" }]]], projectClips);
     state.db = fake.db;
     await expect(appRouter.createCaller(context()).network.projects.publish(project)).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
     expect(fake.rows(projects)).toHaveLength(0);
@@ -800,9 +811,9 @@ describe("network security and contracts", () => {
 
   it("enforces global and account clip-row limits independently of project count", async () => {
     const caller = appRouter.createCaller(context());
-    state.results.push([{ id: 1 }], [], [{ key: clip.storageKey }], counts(), counts(1200, 0));
+    state.results.push([{ id: 1 }], [], [{ key: storedKey(7) }], counts(), counts(1200, 0));
     await expect(caller.network.projects.publish(project)).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS", message: "Total project clip capacity reached" });
-    state.results.push([{ id: 1 }], [], [{ key: clip.storageKey }], counts(), counts(120, 120));
+    state.results.push([{ id: 1 }], [], [{ key: storedKey(7) }], counts(), counts(120, 120));
     await expect(caller.network.projects.publish(project)).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS", message: "Account project clip capacity reached" });
     expect(state.inserted).toHaveLength(0);
   });
@@ -846,7 +857,7 @@ describe("network security and contracts", () => {
 describe("publish idempotency", () => {
   const seed = () => recordDb([
     [challenges, [{ id: 5, visibility: "public" }]],
-    [uploads, [7, 8].map(userId => ({ userId, storageKey: `uploads/${userId}/known.mp4`, mimeType: "video/mp4", status: "completed" }))],
+    [uploads, [7, 8].map(userId => ({ userId, storageKey: `${storedKey(userId)}`, mimeType: "video/mp4", status: "completed" }))],
   ]);
 
   it("enforces a nullable legacy-compatible per-user unique key", () => {
@@ -897,7 +908,7 @@ describe("publish idempotency", () => {
       { ...project, challengeId: 5 }, { ...project, clips: [{ ...clip, caption: "Changed" }] },
       { ...project, clips: [{ ...clip, start: 0.1 }] }, { ...project, clips: [clip, clip] },
     ]) await expect(a.publish(changed)).rejects.toMatchObject({ code: "CONFLICT" });
-    const other = await b.publish({ ...project, expectedUserId: 8, clips: [{ ...clip, storageKey: "uploads/8/known.mp4" }] });
+    const other = await b.publish({ ...project, expectedUserId: 8, clips: [{ ...clip }] });
     expect(other.id).not.toBe(first.id);
     expect(fake.rows(projects)).toHaveLength(2);
     expect(fake.rows(projectClips)).toHaveLength(2);
@@ -910,7 +921,7 @@ describe("publish idempotency", () => {
     expect(results.filter(x => x.status === "fulfilled")).toHaveLength(1);
     expect((results.find(x => x.status === "rejected") as PromiseRejectedResult).reason).toMatchObject({ code: "CONFLICT" });
     expect(fake.rows(projects)).toHaveLength(1);
-    const failing = recordDb([[uploads, [{ userId: 7, storageKey: clip.storageKey, mimeType: "video/mp4", status: "completed" }]]], projectClips);
+    const failing = recordDb([[uploads, [{ userId: 7, storageKey: storedKey(7), mimeType: "video/mp4", status: "completed" }]]], projectClips);
     state.db = failing.db;
     await expect(caller.publish(project)).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
     expect(failing.rows(projects)).toHaveLength(0);
@@ -946,7 +957,7 @@ it("composer reuses its draft key and cached upload after a lost publish respons
   const mount = () => { renderToStaticMarkup(React.createElement(Composer, { auth, onBack: () => {}, navigate: () => {} })); return composer.submit!; };
   try {
     composer.invalidate.mockReset().mockResolvedValue(undefined);
-    composer.upload.mockReset().mockRejectedValueOnce(new Error("upload response lost")).mockResolvedValue({ key: "uploads/7/stored.mp4" });
+    composer.upload.mockReset().mockRejectedValueOnce(new Error("upload response lost")).mockResolvedValue({ uploadId: "00000000-0000-4000-8000-000000000005" });
     composer.publish.mockReset().mockRejectedValueOnce(new Error("publish response lost")).mockResolvedValue({ id: 12 });
     const submit = mount();
     await expect(submit(draft)).rejects.toThrow("reserved capacity");

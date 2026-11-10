@@ -8,12 +8,19 @@ import { PRIVATE_MEDIA_STORAGE_IMPLEMENTED } from "@shared/uploadPaths";
 const normalBodyBytes = 256 * 1024;
 const base64Bytes = (bytes: number) => Math.ceil(bytes / 3) * 4;
 export const TRPC_NORMAL_BODY_LIMIT = normalBodyBytes;
-export const TRPC_MEDIA_BODY_LIMIT = base64Bytes(20 * 1024 * 1024) + normalBodyBytes;
+export const TRPC_MEDIA_BODY_LIMIT = base64Bytes(6 * 1024 * 1024) + normalBodyBytes;
 export const TRPC_RESUME_BODY_LIMIT = base64Bytes(2 * 1024 * 1024) + normalBodyBytes;
 
 const largeProcedures = new Map<string, number>([
   ["network.clips.upload", TRPC_MEDIA_BODY_LIMIT],
   ["network.profile.uploadResume", TRPC_RESUME_BODY_LIMIT],
+]);
+const unbatchableProcedures = new Set([
+  "network.clips.upload", "network.clips.reserve", "network.clips.resume", "network.clips.complete",
+  "network.projects.publish", "network.profile.uploadResume",
+]);
+const privateMediaWrites = new Set([
+  "network.clips.upload", "network.clips.reserve", "network.clips.resume", "network.clips.complete", "network.projects.publish",
 ]);
 const ordinaryJson = express.json({ limit: TRPC_NORMAL_BODY_LIMIT, inflate: false });
 const mediaJson = express.json({ limit: TRPC_MEDIA_BODY_LIMIT, inflate: false });
@@ -79,8 +86,8 @@ export function createTrpcBodyLimits(privateMediaReady = PRIVATE_MEDIA_STORAGE_I
     failure(res, 400, "BAD_REQUEST", "Invalid tRPC request path or batch parameter");
     return;
   }
-  const indexes = route.paths.flatMap((path, index) => largeProcedures.has(path) ? [index] : []);
-  if (!privateMediaReady && route.paths.some(path => path === "network.clips.upload" || path === "network.projects.publish")) {
+  const indexes = route.paths.flatMap((path, index) => unbatchableProcedures.has(path) ? [index] : []);
+  if (!privateMediaReady && route.paths.some(path => privateMediaWrites.has(path))) {
     res.setHeader("Connection", "close");
     failure(res, 503, "SERVICE_UNAVAILABLE", "Video publishing is paused until private media storage is ready");
     return;
@@ -107,12 +114,13 @@ export function createTrpcBodyLimits(privateMediaReady = PRIVATE_MEDIA_STORAGE_I
   };
 
   if (!indexes.length) return parse(ordinaryJson);
+  const bodyLimit = largeProcedures.get(route.paths[indexes[0]!]!);
+  if (bodyLimit === undefined) return parse(ordinaryJson);
   // Do not read, buffer, or parse the body before the full existing auth check.
   // Close on early denial rather than keep a connection with an unread body.
   void sdk.authenticateRequest(req).then(user => {
     if (!user) throw new Error("Unauthenticated");
-    const limit = largeProcedures.get(route.paths[indexes[0]!]!)!;
-    parse(limit === TRPC_MEDIA_BODY_LIMIT ? mediaJson : resumeJson, indexes[0]);
+    parse(bodyLimit === TRPC_MEDIA_BODY_LIMIT ? mediaJson : resumeJson, indexes[0]);
   }).catch(() => {
     if (res.headersSent) return;
     res.setHeader("Connection", "close");

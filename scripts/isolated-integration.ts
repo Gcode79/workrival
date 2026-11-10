@@ -71,7 +71,7 @@ async function migrationSnapshot() {
   const names = (await readdir(dir)).filter(name => /^\d{4}_.+\.sql$/.test(name)).sort();
   const expected = parsed.entries.map(e => `${e.tag}.sql`);
   assert.deepEqual(names, expected, "Migration files and journal must agree");
-  check(["0000", "0001", "0002", "0003", "0004", "0005"].every((prefix, i) => names[i]?.startsWith(prefix + "_")), "migrations 0000–0005 are present in journal order");
+  check(["0000", "0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009"].every((prefix, i) => names[i]?.startsWith(prefix + "_")), "migrations 0000–0009 are present in journal order");
   const contents = await Promise.all(names.map(name => readFile(join(dir, name), "utf8")));
   const digest = createHash("sha256").update(journal + contents.join("\n")).digest("hex");
   return { names, contents, digest };
@@ -119,13 +119,17 @@ async function main() {
   const output = join(bundleDir, "bundle.mjs");
   await build({
     absWorkingDir: ROOT, outfile: output, bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "silent",
-    stdin: { contents: `export { networkRouter } from ${JSON.stringify(join(ROOT, "server/networkRouter.ts"))};\nexport { dashboardRouter } from ${JSON.stringify(join(ROOT, "server/dashboardRouter.ts"))};\nexport { moderationRouter } from ${JSON.stringify(join(ROOT, "server/moderationRouter.ts"))};\nexport { getDb } from ${JSON.stringify(join(ROOT, "server/db.ts"))};\nexport { projects, challengeVotes } from ${JSON.stringify(join(ROOT, "drizzle/schema.ts"))};\nexport { sql, eq, and } from 'drizzle-orm';`, resolveDir: ROOT, loader: "ts" },
+    stdin: { contents: `export { networkRouter } from ${JSON.stringify(join(ROOT, "server/networkRouter.ts"))};\nexport { dashboardRouter } from ${JSON.stringify(join(ROOT, "server/dashboardRouter.ts"))};\nexport { moderationRouter } from ${JSON.stringify(join(ROOT, "server/moderationRouter.ts"))};\nexport { lookupPublicVideo } from ${JSON.stringify(join(ROOT, "server/_core/mediaRoutes.ts"))};\nexport { enqueuePrivateMediaDeletion, processPrivateMediaDeletionQueue } from ${JSON.stringify(join(ROOT, "server/privateMediaDeletion.ts"))};\nexport { getDb } from ${JSON.stringify(join(ROOT, "server/db.ts"))};\nexport { projects, challengeVotes } from ${JSON.stringify(join(ROOT, "drizzle/schema.ts"))};\nexport { sql, eq, and } from 'drizzle-orm';`, resolveDir: ROOT, loader: "ts" },
     plugins: [{ name: "force-storage-mock", setup(b) {
       b.onResolve({ filter: /^\.\/storage$/ }, args => args.resolveDir === join(ROOT, "server") ? { path: "storage", namespace: "isolated-storage" } : undefined);
       b.onLoad({ filter: /.*/, namespace: "isolated-storage" }, () => ({ loader: "js", contents: `export async function storagePut(key, _bytes, _type) { globalThis.__isolatedStorage.calls++; const dot = key.lastIndexOf('.'); const stored = key.slice(0,dot) + '_1234abcd' + key.slice(dot); return { key: stored, url: '/mock-storage/' + stored }; }` }));
+      b.onResolve({ filter: /^(?:\.\/|\.\.\/)?supabaseMediaStorage$/ }, args => [join(ROOT, "server"), join(ROOT, "server/_core")].includes(args.resolveDir) ? { path: "supabase-media-storage", namespace: "isolated-supabase" } : undefined);
+      b.onLoad({ filter: /.*/, namespace: "isolated-supabase" }, () => ({ loader: "js", contents: `export const PRIVATE_MEDIA_BUCKET = 'workrival-private-media'; export async function uploadPrivateVideo() { globalThis.__isolatedStorage.calls++; } export async function createPrivateVideoSignedUrl() { throw new Error('Live Supabase access is blocked in isolated tests'); } export async function deletePrivateVideo() { throw new Error('Live Supabase access is blocked in isolated tests'); }` }));
+      b.onResolve({ filter: /^\.\.\/shared\/uploadPaths$/ }, args => args.resolveDir === join(ROOT, "server") ? { path: "upload-paths", namespace: "isolated-media-gate" } : undefined);
+      b.onLoad({ filter: /.*/, namespace: "isolated-media-gate" }, () => ({ loader: "js", contents: `export const PRIVATE_MEDIA_STORAGE_IMPLEMENTED = true;` }));
     } }],
   });
-  const { networkRouter, dashboardRouter, moderationRouter, getDb, projects, challengeVotes, sql, eq, and } = await import(pathToFileURL(output).href);
+  const { networkRouter, dashboardRouter, moderationRouter, lookupPublicVideo, enqueuePrivateMediaDeletion, processPrivateMediaDeletionQueue, getDb, projects, challengeVotes, sql, eq, and } = await import(pathToFileURL(output).href);
   const db = await getDb(); appPool = db?.$client;
   check(Boolean(appPool), "actual application DB adapter initialized with guarded local URL");
   const storage = (globalThis as any).__isolatedStorage as { calls: number };
@@ -165,30 +169,41 @@ async function main() {
   const upload = (who: number) => ({ expectedUserId: who, filename: "synthetic.mp4", mimeType: "video/mp4" as const, base64: mp4.toString("base64") });
   await rejection(() => A.clips.upload(upload(bob.id)), "FORBIDDEN", "upload bound to authenticated identity");
   const au = await A.clips.upload(upload(alice.id)), bu = await B.clips.upload(upload(bob.id));
-  check(storage.calls === 2, "only mocked storagePut called for synthetic uploads");
-  const clip = (key: string) => [{ stage: "before" as const, storageKey: key, start: 0, end: 1, caption: "" }];
-  const draft = (who: number, key: string, title: string, challengeId?: number) => ({ expectedUserId: who, idempotencyKey: randomBytes(16).toString("hex"), title, description: "Synthetic project", profession: "Carpentry", workType: "practice" as const, clips: clip(key), challengeId, rightsConsent: true as const, truthfulWork: true as const, authenticityAttestation: true as const });
+  check(storage.calls === 2, "only the mocked Supabase adapter was called for synthetic uploads");
+  const privateKey = (who: number, uploadId: string) => `uploads/${who}/${uploadId}.mp4`;
+  const clip = (uploadId: string) => [{ stage: "before" as const, uploadId, start: 0, end: 1, caption: "" }];
+  const draft = (who: number, uploadId: string, title: string, challengeId?: number) => ({ expectedUserId: who, idempotencyKey: randomBytes(16).toString("hex"), title, description: "Synthetic project", profession: "Carpentry", workType: "practice" as const, clips: clip(uploadId), challengeId, rightsConsent: true as const, truthfulWork: true as const, authenticityAttestation: true as const });
   const mainChallenge = await A.challenges.create({ title: "Synthetic challenge", profession: "Carpentry", description: "Test" });
-  const withoutAttestation: any = draft(alice.id, au.key, "Missing attestation", mainChallenge.id); delete withoutAttestation.authenticityAttestation;
+  const withoutAttestation: any = draft(alice.id, au.uploadId, "Missing attestation", mainChallenge.id); delete withoutAttestation.authenticityAttestation;
   await rejection(() => A.projects.publish(withoutAttestation), "BAD_REQUEST", "missing creator authenticity attestation rejected");
-  await rejection(() => B.projects.publish(draft(bob.id, au.key, "Foreign upload", mainChallenge.id)), "FORBIDDEN", "publishing another member's upload rejected");
-  const apDraft = draft(alice.id, au.key, "Alice challenge", mainChallenge.id);
+  await rejection(() => B.projects.publish(draft(bob.id, au.uploadId, "Foreign upload", mainChallenge.id)), "FORBIDDEN", "publishing another member's upload rejected");
+  const apDraft = draft(alice.id, au.uploadId, "Alice challenge", mainChallenge.id);
   const [ap, apRetry] = await Promise.all([A.projects.publish(apDraft), A.projects.publish(apDraft)]);
   const [replayRows] = await connection.execute<any[]>("SELECT COUNT(*) AS n FROM network_projects WHERE userId = ? AND publishKey = ?", [alice.id, apDraft.idempotencyKey]);
   check(ap.id === apRetry.id && Number(replayRows[0].n) === 1, "concurrent identical publishes return one persisted project");
   await rejection(() => A.projects.publish({ ...apDraft, title: "Changed" }), "CONFLICT", "same key and changed content rejected");
-  const standalone = await A.projects.publish(draft(alice.id, au.key, "Alice standalone"));
-  const bp = await B.projects.publish(draft(bob.id, bu.key, "Bob challenge", mainChallenge.id));
+  const standalone = await A.projects.publish(draft(alice.id, au.uploadId, "Alice standalone"));
+  const bp = await B.projects.publish(draft(bob.id, bu.uploadId, "Bob challenge", mainChallenge.id));
   const [att] = await connection.execute<any[]>("SELECT rightsAttestedAt, truthfulAttestedAt, authenticityAttestedAt FROM network_projects WHERE id = ?", [ap.id]);
   check(Boolean(att[0]?.rightsAttestedAt && att[0]?.truthfulAttestedAt && att[0]?.authenticityAttestedAt), "all three creator attestations persisted in SQL");
   const publicProject = await N.projects.get({ id: ap.id });
   check(publicProject.creatorAuthenticityAttested === true && publicProject.author.displayName === "Member", "public project shows attestation and masks private profile name");
+  phase = "private media read authorization";
+  const [mediaClip] = await connection.execute<any[]>("SELECT id FROM network_project_clips WHERE projectId = ? ORDER BY position LIMIT 1", [ap.id]);
+  check(await lookupPublicVideo(ap.id, Number(mediaClip[0].id), db) === privateKey(alice.id, au.uploadId), "public clip resolves only its completed upload key for server-side streaming");
+  check(await lookupPublicVideo(ap.id, Number(mediaClip[0].id) + 100000, db) === null, "clip ID from another or missing story cannot be substituted");
+  await connection.execute("UPDATE network_projects SET visibility = 'hidden' WHERE id = ?", [ap.id]);
+  check(await lookupPublicVideo(ap.id, Number(mediaClip[0].id), db) === null, "hidden story immediately fails new media authorization");
+  await connection.execute("UPDATE network_projects SET visibility = 'public' WHERE id = ?", [ap.id]);
+  await connection.execute("UPDATE network_uploads SET status = 'deleting' WHERE storageKey = ?", [privateKey(alice.id, au.uploadId)]);
+  check(await lookupPublicVideo(ap.id, Number(mediaClip[0].id), db) === null, "revoked upload cannot be streamed while deletion is pending");
+  await connection.execute("UPDATE network_uploads SET status = 'completed' WHERE storageKey = ?", [privateKey(alice.id, au.uploadId)]);
   const [legacy] = await connection.execute<any>("INSERT INTO network_projects (userId, title, description, profession, workType, rightsAttestedAt, truthfulAttestedAt, authenticityAttestedAt) VALUES (?, 'Legacy synthetic', 'Test', 'Carpentry', 'practice', NOW(), NOW(), NULL)", [alice.id]);
   check((await N.projects.get({ id: legacy.insertId })).creatorAuthenticityAttested === false, "legacy null attestation is not claimed as attested");
 
   phase = "challenge entries and votes";
   const challenge2 = await B.challenges.create({ title: "Synthetic second", profession: "Carpentry", description: "Test" });
-  const ap2 = await A.projects.publish(draft(alice.id, au.key, "Alice second challenge", challenge2.id));
+  const ap2 = await A.projects.publish(draft(alice.id, au.uploadId, "Alice second challenge", challenge2.id));
   await B.challenges.vote({ challengeId: mainChallenge.id, projectId: ap.id });
   await C.challenges.vote({ challengeId: mainChallenge.id, projectId: ap.id });
   await rejection(() => B.challenges.vote({ challengeId: mainChallenge.id, projectId: bp.id }), "CONFLICT", "one vote per account per challenge, even for different entry");
@@ -197,10 +212,10 @@ async function main() {
   const entries = await N.challenges.entries({ challengeId: mainChallenge.id, limit: 20 });
   check(entries.items.find((x: any) => x.id === ap.id)?.voteCount === 2 && entries.items.find((x: any) => x.id === bp.id)?.voteCount === 1, "challenge entry vote counts match persisted SQL");
   const duplicateChallenge = await B.challenges.create({ title: "Duplicate entry test", profession: "Painting", description: "Test" });
-  const duplicate1 = await B.projects.publish(draft(bob.id, bu.key, "First Bob entry", duplicateChallenge.id));
+  const duplicate1 = await B.projects.publish(draft(bob.id, bu.uploadId, "First Bob entry", duplicateChallenge.id));
   let duplicate2: { id: number } | undefined;
   let duplicateCode: string | undefined;
-  try { duplicate2 = await B.projects.publish(draft(bob.id, bu.key, "Second Bob entry", duplicateChallenge.id)); } catch (err) { duplicateCode = (err as any).code; }
+  try { duplicate2 = await B.projects.publish(draft(bob.id, bu.uploadId, "Second Bob entry", duplicateChallenge.id)); } catch (err) { duplicateCode = (err as any).code; }
   const [duplicateRows] = await connection.execute<any[]>("SELECT COUNT(*) AS n FROM network_projects WHERE userId = ? AND challengeId = ?", [bob.id, duplicateChallenge.id]);
   finding(Number(duplicateRows[0].n) === 1 && duplicateCode === "CONFLICT", "one challenge entry per account (actual SQL count must remain 1)");
   console.log(`OBSERVED duplicate-entry rows=${Number(duplicateRows[0].n)} rejection=${duplicateCode ?? "none"}`);
@@ -286,6 +301,22 @@ async function main() {
   await connection.query("DELETE FROM network_upload_budget_lock WHERE id = 1");
   await rejection(() => A.challenges.create({ title: "No lock", profession: "Test", description: "Test" }), "SERVICE_UNAVAILABLE", "missing quota lock fails closed");
   await connection.query("INSERT INTO network_upload_budget_lock (id) VALUES (1)");
+  phase = "private media deletion queue";
+  const cleanupKey = `uploads/${bytesUser.id}/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.mp4`;
+  await connection.execute("INSERT INTO network_uploads (userId, storageKey, mimeType, byteLength, status) VALUES (?, ?, 'video/mp4', 123, 'completed')", [bytesUser.id, cleanupKey]);
+  const queued = await db.transaction((tx: any) => enqueuePrivateMediaDeletion(tx, cleanupKey));
+  const [queuedUpload] = await connection.execute<any[]>("SELECT status FROM network_uploads WHERE storageKey = ?", [cleanupKey]);
+  const [queuedCount] = await connection.execute<any[]>("SELECT COUNT(*) AS n FROM network_media_deletion_queue WHERE storageKey = ?", [cleanupKey]);
+  check(queued && queuedUpload[0].status === "deleting" && Number(queuedCount[0].n) === 1, "revocation and exact-object cleanup queue insert commit together");
+  const failedDelete = await processPrivateMediaDeletionQueue({ db, enabled: true, deleteObject: async () => { throw new Error("mock storage failure"); } });
+  const [retryState] = await connection.execute<any[]>("SELECT attempts, lastError, nextAttemptAt > NOW() AS retryScheduled FROM network_media_deletion_queue WHERE storageKey = ?", [cleanupKey]);
+  check(failedDelete.deleted === 0 && failedDelete.pending === 1 && Number(retryState[0].attempts) === 1 && retryState[0].lastError === "storage_delete_failed" && Number(retryState[0].retryScheduled) === 1 && queuedUpload[0].status === "deleting", "storage failure keeps media revoked and schedules a durable retry");
+  await connection.execute("UPDATE network_media_deletion_queue SET nextAttemptAt = NOW() WHERE storageKey = ?", [cleanupKey]);
+  let deletedKey = "";
+  const successfulDelete = await processPrivateMediaDeletionQueue({ db, enabled: true, deleteObject: async (key: string) => { deletedKey = key; } });
+  const [deletedUpload] = await connection.execute<any[]>("SELECT status FROM network_uploads WHERE storageKey = ?", [cleanupKey]);
+  const [remainingJobs] = await connection.execute<any[]>("SELECT COUNT(*) AS n FROM network_media_deletion_queue WHERE storageKey = ?", [cleanupKey]);
+  check(successfulDelete.deleted === 1 && successfulDelete.pending === 0 && deletedKey === cleanupKey && deletedUpload[0].status === "deleted" && Number(remainingJobs[0].n) === 0, "successful retry marks the upload deleted and clears its durable job");
   const finalSnapshot = await migrationSnapshot();
   check(second.digest === finalSnapshot.digest, "migration files did not change during test");
   console.log(`SUMMARY checks=${checks} failed=${failures} mockedStorageCalls=${storage.calls}`);

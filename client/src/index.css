@@ -391,7 +391,22 @@ button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 .member-overview-state { padding: 20px 0; border-bottom: 1px solid var(--line); color: var(--muted-ink); font-size: 15px; }
 .member-overview-state p { margin: 0 0 12px; }
 .member-overview-profile [role="alert"] .button-outline { margin-top: 12px; }
+.social-connections-intro { max-width: 650px; margin: 0 0 10px; color: var(--muted-ink); font-size: 14px; line-height: 1.65; }
+.social-connection-list { margin: 0; padding: 0; list-style: none; }
+.social-connection-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; border-bottom: 1px solid var(--line); }
+.social-connection-copy { min-width: 0; overflow-wrap: anywhere; }
+.social-connection-name { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--ink); font-size: 15px; font-weight: 700; }
+.social-connected-label { display: inline-flex; align-items: center; gap: 4px; color: #42634b; font-size: 11px; font-weight: 600; }
+.social-connection-copy p { margin: 5px 0 0; color: var(--muted-ink); font-size: 13px; line-height: 1.5; }
+.social-connection-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.social-connection-actions .button-outline { min-height: 42px; }
+.social-spin { animation: social-spin .9s linear infinite; }
+@keyframes social-spin { to { transform: rotate(360deg); } }
+.social-connection-feedback { margin: 15px 0 0; padding: 12px 14px; border-left: 2px solid var(--orange); background: var(--stone); color: var(--ink); font-size: 13px; line-height: 1.55; }
+@media (prefers-reduced-motion: reduce) { .social-spin { animation-duration: 1.8s; } }
 @media (max-width: 500px) {
+  .social-connection-row { align-items: flex-start; flex-direction: column; }
+  .social-connection-actions { justify-content: flex-start; }
   .member-overview-counts { grid-template-columns: 1fr; padding: 8px 0; }
   .member-overview-counts > div { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 13px 0; border-left: 0; border-top: 1px solid var(--line); }
   .member-overview-counts > div:first-child { border-top: 0; }

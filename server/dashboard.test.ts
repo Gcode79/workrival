@@ -8,11 +8,16 @@ import { projects } from "../drizzle/schema";
 import type { TrpcContext } from "./_core/context";
 
 const state = vi.hoisted(() => ({ db: null as any, where: [] as any[], projections: [] as any[], tables: [] as any[], failure: null as Error | null, override: null as any }));
-const composer = vi.hoisted(() => ({ submit: null as null | ((draft: any) => Promise<void>), upload: vi.fn(), publish: vi.fn(), invalidate: vi.fn() }));
+const composer = vi.hoisted(() => ({ submit: null as null | ((draft: any) => Promise<void>), upload: vi.fn(), reserve: vi.fn(), resume: vi.fn(), complete: vi.fn(), publish: vi.fn(), invalidate: vi.fn() }));
 vi.mock("./db", () => ({ getDb: async () => state.db }));
 vi.mock("@/lib/trpc", () => ({ trpc: {
   useUtils: () => ({ network: { projects: { list: { invalidate: composer.invalidate } }, challenges: { entries: { invalidate: composer.invalidate } } } }),
-  network: { clips: { upload: { useMutation: () => ({ mutateAsync: composer.upload }) } }, projects: { publish: { useMutation: () => ({ mutateAsync: composer.publish }) } } },
+  network: { clips: {
+    upload: { useMutation: () => ({ mutateAsync: composer.upload }) },
+    reserve: { useMutation: () => ({ mutateAsync: composer.reserve }) },
+    resume: { fetch: composer.resume },
+    complete: { useMutation: () => ({ mutateAsync: composer.complete }) },
+  }, projects: { publish: { useMutation: () => ({ mutateAsync: composer.publish }) } } },
 } }));
 vi.mock("../client/src/components/StoryEditor", () => ({ default: (props: { onPublish: (draft: any) => Promise<void> }) => { composer.submit = props.onPublish; return null; } }));
 import { appRouter } from "./routers";
@@ -214,14 +219,14 @@ describe("composer account binding", () => {
   afterAll(() => vi.unstubAllGlobals());
 
   it("keeps the original account ID for both upload and publish after a session change", async () => {
-    composer.upload.mockReset().mockResolvedValue({ key: "uploads/7/synthetic.mp4" });
+    composer.upload.mockReset().mockResolvedValue({ uploadId: "1d4a26df-0a7e-4c17-a295-3d1c0863d260" });
     composer.publish.mockReset().mockResolvedValue({ id: 10 });
     composer.invalidate.mockReset().mockResolvedValue(undefined);
     const auth = { isAuthenticated: true, loading: false, userId: 7, onRetry: () => {}, onSignIn: () => {} };
     const html = renderToStaticMarkup(React.createElement(Composer, { auth, onBack: () => {}, navigate: () => {} }));
     expect(html).toContain("Video publishing is paused.");
-    expect(html).toContain("disabled new video uploads and story publishing");
-    expect(html).toContain("storage can expose original videos");
+    expect(html).toContain("Uploads and story publishing stay disabled until the private bucket");
+    expect(html).toContain("may still expose original videos");
     const submit = composer.submit!;
     auth.userId = 8; // Simulate a new session after the draft was created.
     await submit({ title: "Test", description: "Test", profession: "Test", workType: "practice", rightsAttested: true, authenticityAttested: true, clips: [{ file: { name: "test.mp4", type: "video/mp4", size: 1 }, start: 0, end: 1, stage: "before", caption: "" }] });

@@ -143,9 +143,17 @@ describe("bounded tRPC body parsing over HTTP", () => {
     expect(state.upserts).toBe(1);
   });
 
-  it("allows the full advertised 20 MiB video and 2 MiB résumé base64 envelopes through parsing", async () => {
+  it("rejects a standard video above the 6 MiB decoded-file limit", async () => {
+    const response = await post("network.clips.upload", body({ ...badVideo(), base64: zeroBase64(6 * 1024 * 1024 + 1) }), bearer());
+    expect(response.status).toBe(400);
+    const validation = JSON.parse((await response.json()).error.json.message);
+    expect(validation[0]).toMatchObject({ code: "too_big", maximum: 8_388_608, path: ["base64"] });
+    expectPrivate(response);
+  });
+
+  it("allows the 6 MiB single-request video and 2 MiB résumé envelopes through parsing", async () => {
     for (const [path, value] of [
-      ["network.clips.upload", { ...badVideo(), base64: zeroBase64(20 * 1024 * 1024) }],
+      ["network.clips.upload", { ...badVideo(), base64: zeroBase64(6 * 1024 * 1024) }],
       ["network.profile.uploadResume", { ...badResume(), base64: zeroBase64(2 * 1024 * 1024) }],
     ] as const) {
       const response = await post(path, body(value), bearer());

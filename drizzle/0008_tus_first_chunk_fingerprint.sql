@@ -1,0 +1,1 @@
+ALTER TABLE `network_uploads` ADD `tusFirstChunkSha256` char(64);

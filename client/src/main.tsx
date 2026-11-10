@@ -1,6 +1,6 @@
 import { trpc } from "@/lib/trpc";
 import { installAuthCacheGuard } from "@/_core/hooks/authCache";
-import { COOKIE_NAME, UNAUTHED_ERR_MSG } from '@shared/const';
+import { UNAUTHED_ERR_MSG } from '@shared/const';
 import { isLargeUploadPath } from "@shared/uploadPaths";
 import { hashKey, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { httpBatchLink, httpLink, splitLink, TRPCClientError } from "@trpc/client";
@@ -8,6 +8,7 @@ import { getMutationKey, getQueryKey } from "@trpc/react-query";
 import { createRoot } from "react-dom/client";
 import superjson from "superjson";
 import App from "./App";
+import { previewAuthHeaders } from "./lib/sessionHeaders";
 import { startLogin } from "./const";
 import "./index.css";
 
@@ -48,20 +49,7 @@ queryClient.getMutationCache().subscribe(event => {
 const httpOptions = {
   url: "/api/trpc",
   transformer: superjson,
-  headers() {
-    // Preview can use the host-provided bearer when cross-site cookies are blocked.
-    // A session cookie, when present, still takes precedence on the server.
-    try {
-      const raw = sessionStorage.getItem("manus-cookie");
-      if (raw) {
-        const prefix = `${COOKIE_NAME}=`;
-        const pair = raw.split(";").find(s => s.trim().startsWith(prefix));
-        const token = pair?.trim().slice(prefix.length);
-        if (token) return { Authorization: `Bearer ${token}` };
-      }
-    } catch { /* sessionStorage unavailable */ }
-    return {};
-  },
+  headers: previewAuthHeaders,
   fetch: ((input, init) => globalThis.fetch(input, {
     ...(init ?? {}),
     credentials: "include",

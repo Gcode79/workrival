@@ -1,36 +1,34 @@
 # WorkRival — current project status
 
-Last updated: November 6, 2026. WorkRival is an early mobile-first professional network concept for hands-on workers. This file supplements `README.md`; it does not claim the product is deployed or ready for public launch.
+Last updated: November 10, 2026. WorkRival is an early mobile-first professional network prototype. Its build pipeline is prepared and passes local preflight, but this is not a claim that the service is production-ready or deployed.
 
 ## What is implemented
 
-The app includes public browsing, profession-focused challenges, optional participation and community voting, member profiles, an optional private PDF résumé, a before/process/after story editor, creator authenticity attestations, reporting and limited admin review, a member dashboard, and search-friendly public page metadata. The interface supports device-native link sharing and a copy-link fallback.
+The app includes public browsing, profession-focused challenges, voting, member profiles, a private-by-default résumé, a before/process/after story editor, creator authenticity attestations, reporting and limited admin review, a member dashboard, public-page metadata, and native link sharing with copy-link fallback.
+
+The application has local code for private Supabase Storage, opaque upload IDs, an authenticated same-origin TUS relay, an access-checked media proxy, and durable reference-aware deletion/retry. Uploads of up to 6 MiB use the server adapter; larger files use TUS with fixed 6 MiB chunks and a 20 MiB maximum. The implementation keeps the service key, provider session URL, signed URL, and private object path server-side. Public playback checks current story visibility, clip membership, and completed-upload state.
+
+Provider-specific account-link start/callback/status/disconnect code exists for Instagram, Facebook, TikTok, and YouTube. Tokens are encrypted server-side, and OAuth state is bound to the initiating member and session. This is account linking only: video import and direct publishing are not implemented. YouTube linking currently requires a Google account with exactly one channel; the UI discloses that limitation before OAuth.
 
 ## Important limits
 
-- Video upload and story publication are deliberately blocked in the current build. The existing app storage path can expose original footage and does not provide the deletion controls needed for safe posting.
-- A private Supabase Storage bucket, `workrival-private-media`, has been created and verified in the owner-designated main project. It has a 20 MiB per-file limit and accepts MP4, WebM, and QuickTime video types. No objects were uploaded; the app is not yet connected to this bucket. Staging, Supabase Database, and Supabase Auth were not changed.
-- Instagram, Facebook, TikTok, and YouTube account connections, sign-in, imports, and direct video publishing are not implemented. Link sharing is not a substitute for those integrations.
-- The creator attestation is a pledge, not independent verification. The app cannot reliably prove a video is not AI-generated.
-- A domain has not been purchased or connected. This prototype has not been deployed. Hosting, storage, egress, and database usage may incur costs; free-tier limits are not a guarantee of unlimited or zero-cost operation.
+- **Video remains fail-closed.** `PRIVATE_MEDIA_STORAGE_IMPLEMENTED` is still `false`; uploads and story publishing remain disabled before large request bodies are parsed. No live Supabase Storage request or object upload/delete has been performed. The private bucket is configured in the designated main project (20 MiB, MP4/WebM/QuickTime); staging, Supabase Database, and Supabase Auth were not changed.
+- TUS and private media behavior are validated with mocks and a local isolated database only. Do not enable the media gate until real provider behavior is separately approved and verified. Any real object test still needs separate approval. Previously shared legacy direct storage links, if any, may remain accessible.
+- The four social integrations are not live: provider app credentials, registered callbacks, permission grants, app review, and real account authorization are not configured or verified. See [`social-integrations.md`](/home/ubuntu/workstory/social-integrations.md).
+- WorkRival sign-in is separate from these provider connections. Creator attestation is not independent verification; the platform cannot reliably prove a video was not AI-generated or previously altered.
+- The application code requires migrations 0006–0009. Those migrations passed only in a disposable local database and have **not** been applied to the managed project database.
+- The Dockerfile, health route, no-cost preflight command, and manual Webdev deployment declaration are prepared. `publishing.auto_publish` is `false`. No deployment occurred. A public domain/origin is not selected, and hosting, storage, egress, and database use are not guaranteed to remain free.
 
-## Test evidence
+## Latest validation evidence
 
-`QUALITY.md` records the last checks and their limits: TypeScript, automated tests, isolated database tests, mocked video-export checks, a production build, and dependency scanning. Those checks do not establish real-device video behavior, working social integrations, production security, or launch readiness.
+On November 10, `pnpm preflight:deploy` passed sequentially: TypeScript check, **210 automated tests across 21 files**, **6 mocked video-export checks**, and the production client/server build. The build produces `dist/public/index.html` and `dist/index.js`. Vite still reports two non-blocking warnings: the runtime platform-config script is deliberately external, and the JavaScript bundle is above 500 kB (about 618 kB raw / 180 kB gzip). A local HTTP smoke check returned 200 for `/api/health` and `/manus-routes.json`; TUS creation returned 503 while the fail-closed gate was off.
 
-- On November 6, a screenshot exposed a public-feed error: tRPC infinite queries send `direction: "forward"`, which the app’s strict list schemas rejected. The feed, challenge, challenge-entry, and moderation list inputs now accept that expected field while remaining strict for other unknown keys. User-facing list errors no longer display raw validator details. TypeScript passed; 176 automated tests across 14 files passed; six video-export checks passed; the production build succeeded with existing bundling/chunk-size warnings; and a read-only local HTTP check returned 200 for health, route manifest, and the public feed (zero stories currently returned). No deployment occurred.
+A guarded isolated MariaDB 10.11 run applied migrations 0000–0009 and passed **63 checks**. The disposable loopback database and datadir were removed. Supabase calls were mocked and external fetch was blocked; the managed database and live storage were not used. An independent read-only code review found one YouTube eligibility gap; the member UI now discloses the single-channel restriction before OAuth. See [`QUALITY.md`](/home/ubuntu/workstory/QUALITY.md) for detailed evidence and limits.
 
-## Next work
+## Remaining launch blockers
 
-Connect the server to the private bucket, add authorization and deletion behavior, and validate the resulting media flow before re-enabling posting. Then address the provider-specific integration prerequisites, moderation coverage, account/session checks, cost controls, real-device testing, and the owner's launch-domain decision. Keep deployment off unless the owner explicitly requests it.
-
-## Deployment blockers
-
-These gaps must be resolved before the app is considered deployment-ready for a public audience:
-
-1. **Video Integration**: The server is not yet wired to the private `workrival-private-media` Supabase bucket. Uploads and publication remain disabled to prevent privacy leaks and ensure safe deletion behavior.
-2. **Social Connections**: Official API integrations for Instagram, Facebook, TikTok, and YouTube (sign-in, importing, and direct publishing) are not implemented. Developer credentials and platform approvals are prerequisites.
-3. **Moderation Coverage**: While stories can be reported, profiles and challenge text lack equivalent reporting and admin-hide controls.
-4. **Abuse and Cost Controls**: Multi-instance request-rate limits, egress monitoring, and shared budget controls are missing. The $0 budget cannot be guaranteed without these.
-5. **Operational Testing**: End-to-end session behavior, cross-site cookies, and media playback have not been validated on real mobile devices outside the sandbox.
-6. **Infrastructure**: A production domain has not been selected or connected, and SEO configurations (sitemap, canonicals) are pending that decision.
+1. **Private media:** Obtain separate approval for live storage validation, verify TUS upload/playback/deletion against the real private bucket, and keep the gate off until then.
+2. **Database rollout:** Review and apply migrations 0006–0009 to the managed database through an explicit controlled step before any deployment using this code.
+3. **Social providers:** Supply provider app credentials, configure fixed HTTPS callbacks, obtain any required permissions/reviews, and validate real account flows. Import and direct publishing remain separate unimplemented features.
+4. **Safety and operations:** Broader moderation/appeals, real-device session and media testing, multi-instance abuse and egress controls, observability, and a cost plan remain open. A strict $0 budget cannot guarantee $0 hosting or viral video delivery.
+5. **Public launch:** Choose and verify a public domain/origin and complete any required canonical, sitemap, provider callback, and deployment setup. Deployment remains on hold.

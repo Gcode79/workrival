@@ -8,6 +8,10 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { parseTrustedOrigins, privateNoStore, trpcRequestSecurity } from "./csrf";
 import { trpcBodyLimits } from "./bodyLimits";
+import { registerPrivateMediaRoutes } from "./mediaRoutes";
+import { registerTusRoutes } from "./tusRoutes";
+import { registerSocialOAuthRoutes } from "./socialRoutes";
+import { startPrivateMediaDeletionWorker } from "../privateMediaDeletion";
 import { serveStatic, setupVite } from "./vite";
 
 async function startServer() {
@@ -18,11 +22,16 @@ async function startServer() {
   app.use("/api/trpc", trpcRequestSecurity(parseTrustedOrigins(process.env.TRPC_TRUSTED_ORIGINS)));
   app.use("/api/trpc", trpcBodyLimits);
   app.use("/api/oauth/callback", privateNoStore);
+  app.use("/api/social/callback", privateNoStore);
   app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
   app.get("/api/platform/config.js", (_req, res) => {
     res.set("Cache-Control", "no-store").type("application/javascript").send(publicPlatformScript());
   });
+  registerPrivateMediaRoutes(app);
+  registerTusRoutes(app);
+  registerSocialOAuthRoutes(app);
   registerOAuthRoutes(app);
+  startPrivateMediaDeletionWorker();
   // tRPC API
   app.use(
     "/api/trpc",
