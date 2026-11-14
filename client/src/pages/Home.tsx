@@ -85,7 +85,7 @@ function Brand({ onClick }: { onClick: () => void }) {
   return (
     <button className="brand" type="button" onClick={onClick} aria-label="WorkRival — go to Discover">
       <img className="brand-mark" src="/workrival-mark.svg" alt="" aria-hidden="true" />
-      <span>WORK<span className="brand-rival">RIVAL</span><span className="brand-period">.</span></span>
+      <span>Work<span className="brand-rival">Rival</span></span>
     </button>
   );
 }
