@@ -419,6 +419,9 @@ button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 /* WorkRival brand palette: electric blue for navigation, orange for action, navy for trust. */
 .brand { text-transform: none; }
 .brand-rival { color: var(--orange-text); }
+.brand-copy { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 3px; color: var(--deep-navy); }
+.brand-wordmark { display: block; line-height: 1; }
+.brand-tagline { display: none; color: var(--muted-ink); font-family: "DM Sans", sans-serif; font-size: 7px; font-weight: 700; letter-spacing: .11em; line-height: 1.2; }
 .bottom-nav { background: color-mix(in srgb, var(--paper) 98%, transparent); }
 .bottom-nav .nav-item.is-active .nav-icon,
 .side-nav .nav-item.is-active .nav-icon { color: var(--brand-blue); }
@@ -454,3 +457,4 @@ button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 .network-notice.is-error { background: #fff0e2; }
 .project-image { background: var(--stone); }
 .button-dark:hover { background: #1a2d4b; }
+@media (min-width: 1024px) { .side-rail .brand-tagline { display: block; } }

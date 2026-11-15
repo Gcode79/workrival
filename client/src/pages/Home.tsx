@@ -83,9 +83,12 @@ const navigation: { id: AppTab; label: string; icon: typeof Compass }[] = [
 
 function Brand({ onClick }: { onClick: () => void }) {
   return (
-    <button className="brand" type="button" onClick={onClick} aria-label="WorkRival — go to Discover">
+    <button className="brand" type="button" onClick={onClick} aria-label="WorkRival — Real skill. Real competition. Go to Discover">
       <img className="brand-mark" src="/workrival-mark.svg" alt="" aria-hidden="true" />
-      <span>Work<span className="brand-rival">Rival</span></span>
+      <span className="brand-copy">
+        <span className="brand-wordmark">Work<span className="brand-rival">Rival</span></span>
+        <span className="brand-tagline">REAL SKILL. REAL COMPETITION.</span>
+      </span>
     </button>
   );
 }
