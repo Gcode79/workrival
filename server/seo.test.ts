@@ -51,9 +51,13 @@ describe("public SEO pages", () => {
     expect(html).toContain("/api/platform/config.js");
     expect(html).not.toContain('rel="canonical"');
     expect(html).not.toContain('property="og:url"');
-    expect(html).toContain('property="og:image" content="https://files.manuscdn.com/user_upload_by_module/session_file/310519664052931885/SkhdFiSLJmeYoPHD.png"');
-    expect(html).toContain('name="twitter:image" content="https://files.manuscdn.com/user_upload_by_module/session_file/310519664052931885/SkhdFiSLJmeYoPHD.png"');
-    expect(html).toContain('property="og:image:alt" content="WorkRival logo"');
+    expect(html).toContain('property="og:image" content="https://files.manuscdn.com/user_upload_by_module/session_file/310519664052931885/irzMWbfGgPTPCRAT.jpg"');
+    expect(html).toContain('property="og:image:type" content="image/jpeg"');
+    expect(html).toContain('property="og:image:width" content="1080"');
+    expect(html).toContain('property="og:image:height" content="793"');
+    expect(html).toContain('name="twitter:image" content="https://files.manuscdn.com/user_upload_by_module/session_file/310519664052931885/irzMWbfGgPTPCRAT.jpg"');
+    expect(html).toContain('property="og:image:alt" content="WorkRival logo with the tagline Real Skill. Real Competition."');
+    expect(html).toContain('name="twitter:image:alt" content="WorkRival logo with the tagline Real Skill. Real Competition."');
     expect((html.match(/<title>/g) ?? []).length).toBe(1);
     expect((html.match(/name="description"/g) ?? []).length).toBe(1);
   });

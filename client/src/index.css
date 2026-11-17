@@ -458,3 +458,74 @@ button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 .project-image { background: var(--stone); }
 .button-dark:hover { background: #1a2d4b; }
 @media (min-width: 1024px) { .side-rail .brand-tagline { display: block; } }
+
+
+/* Use the supplied WorkRival lockup exactly as delivered. Its sampled midnight field anchors both bars. */
+:root { --brand-header-bg: #00020f; }
+.top-bar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: auto;
+  min-height: 106px;
+  padding: 6px 20px;
+  border-bottom: 1px solid rgba(245, 247, 252, .2);
+  background: var(--brand-header-bg);
+  color: var(--paper);
+}
+.brand {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  line-height: 0;
+}
+.brand-image {
+  display: block;
+  width: min(132px, 40vw);
+  height: auto;
+  object-fit: contain;
+}
+.top-bar .header-signin,
+.top-bar .header-profile { color: var(--paper); }
+.top-context { color: rgba(245, 247, 252, .72); }
+.top-bar .icon-button {
+  border-color: rgba(245, 247, 252, .24);
+  background: transparent;
+  color: var(--paper);
+}
+.top-bar .icon-button:hover { background: rgba(245, 247, 252, .1); }
+.app-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: nowrap;
+  width: 100%;
+  max-width: none;
+  min-height: 140px;
+  margin: 0;
+  padding: 16px 20px 88px;
+  background: var(--brand-header-bg);
+  color: var(--paper);
+}
+.app-footer .brand { margin-inline: auto; }
+.app-footer .brand-image { width: min(160px, 42vw); }
+@media (min-width: 700px) {
+  .top-bar { padding-left: 34px; padding-right: 34px; }
+}
+@media (min-width: 1024px) {
+  .top-bar { padding-left: 45px; padding-right: 45px; }
+  .app-footer { padding: 16px 45px 24px; }
+}
+@media (min-width: 1350px) {
+  .top-bar { padding-left: 60px; padding-right: 60px; }
+  .app-footer { padding-left: 60px; padding-right: 60px; }
+}
+@media (max-width: 370px) {
+  .brand-image { width: min(120px, 40vw); }
+  .app-footer .brand-image { width: min(136px, 43vw); }
+}

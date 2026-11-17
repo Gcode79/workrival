@@ -5,7 +5,7 @@ import { getDb } from "./db";
 const HOME_TITLE = "WorkRival — Show the work";
 const HOME_DESCRIPTION = "Discover hands-on work on WorkRival, from the first steps through the process to the finished result.";
 const SITE_NAME = "WorkRival";
-const BRAND_IMAGE = "https://files.manuscdn.com/user_upload_by_module/session_file/310519664052931885/SkhdFiSLJmeYoPHD.png";
+const BRAND_IMAGE = "https://files.manuscdn.com/user_upload_by_module/session_file/310519664052931885/irzMWbfGgPTPCRAT.jpg";
 const MAX_ID = 2147483647;
 const LIST_LIMIT = 20;
 
@@ -205,11 +205,11 @@ export function renderSeoHtml(template: string, page: SeoPage, configuredOrigin?
     `<meta property="og:site_name" content="${SITE_NAME}" />`,
     `<meta property="og:title" content="${title}" />`,
     `<meta property="og:description" content="${description}" />`,
-    ...(page.status === 200 ? [`<meta property="og:image" content="${BRAND_IMAGE}" />`, '<meta property="og:image:type" content="image/png" />', '<meta property="og:image:width" content="1200" />', '<meta property="og:image:height" content="1200" />', '<meta property="og:image:alt" content="WorkRival logo" />'] : []),
+    ...(page.status === 200 ? [`<meta property="og:image" content="${BRAND_IMAGE}" />`, '<meta property="og:image:type" content="image/jpeg" />', '<meta property="og:image:width" content="1080" />', '<meta property="og:image:height" content="793" />', '<meta property="og:image:alt" content="WorkRival logo with the tagline Real Skill. Real Competition." />'] : []),
     '<meta name="twitter:card" content="summary" />',
     `<meta name="twitter:title" content="${title}" />`,
     `<meta name="twitter:description" content="${description}" />`,
-    ...(page.status === 200 ? [`<meta name="twitter:image" content="${BRAND_IMAGE}" />`, '<meta name="twitter:image:alt" content="WorkRival logo" />'] : []),
+    ...(page.status === 200 ? [`<meta name="twitter:image" content="${BRAND_IMAGE}" />`, '<meta name="twitter:image:alt" content="WorkRival logo with the tagline Real Skill. Real Competition." />'] : []),
     ...(absoluteUrl ? [`<link rel="canonical" href="${escapeHtml(absoluteUrl)}" />`, `<meta property="og:url" content="${escapeHtml(absoluteUrl)}" />`] : []),
   ].join("\n    ");
   // Keep Vite's transformed scripts, CSS and platform injection intact, but remove the shell defaults.
