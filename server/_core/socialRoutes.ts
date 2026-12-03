@@ -1,4 +1,5 @@
 import type { Express, Request, Response } from "express";
+import { ENV } from "./env";
 import { exchangeSocialAuthorizationCode, parseSocialProvider, socialCallbackUrl } from "../socialProviders";
 import { consumeSocialOAuthState, requestSessionHash, saveSocialConnection } from "../socialStore";
 
@@ -19,6 +20,7 @@ export function registerSocialOAuthRoutes(app: Express) {
     const provider = parseSocialProvider(req.params.provider ?? "");
     if (!provider) { res.status(404).send("Not found"); return; }
 
+    if (!ENV.socialLinkingEnabled) { finish(res, "error", provider); return; }
     const redirectUri = socialCallbackUrl(provider);
     const stateValue = typeof req.query.state === "string" ? req.query.state : "";
     let state: Awaited<ReturnType<typeof consumeSocialOAuthState>> = null;

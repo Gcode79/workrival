@@ -59,14 +59,14 @@ export const publicRepository: SeoRepository = {
     const db = await requireDb();
     const visible = eq(projects.visibility, "public");
     return db.select(projectFields).from(projects)
-      .leftJoin(profiles, and(eq(profiles.userId, projects.userId), eq(profiles.isPublic, true)))
+      .leftJoin(profiles, and(eq(profiles.userId, projects.userId), eq(profiles.isPublic, true), eq(profiles.moderationHidden, false)))
       .where(challengeId === undefined ? visible : and(visible, eq(projects.challengeId, challengeId)))
       .orderBy(desc(projects.id)).limit(LIST_LIMIT);
   },
   async project(id) {
     const db = await requireDb();
     const rows = await db.select(projectFields).from(projects)
-      .leftJoin(profiles, and(eq(profiles.userId, projects.userId), eq(profiles.isPublic, true)))
+      .leftJoin(profiles, and(eq(profiles.userId, projects.userId), eq(profiles.isPublic, true), eq(profiles.moderationHidden, false)))
       .where(and(eq(projects.id, id), eq(projects.visibility, "public"))).limit(1);
     return rows[0];
   },

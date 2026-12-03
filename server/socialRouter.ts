@@ -1,4 +1,5 @@
 import { TRPCError } from "@trpc/server";
+import { ENV } from "./_core/env";
 import { router, protectedProcedure } from "./_core/trpc";
 import { socialProvider } from "../drizzle/schema";
 import { decryptSocialCredentials, isSocialTokenEncryptionReady } from "./socialTokenCrypto";
@@ -20,7 +21,7 @@ function providerRoutes(provider: SocialProvider) {
     connect: protectedProcedure.mutation(async ({ ctx }) => {
       privateResponse(ctx.res);
       const userId = requireMemberId(ctx.user);
-      if (!isSocialTokenEncryptionReady() || !socialProviderStatuses()[provider].configured) {
+      if (!ENV.socialLinkingEnabled || !isSocialTokenEncryptionReady() || !socialProviderStatuses()[provider].configured) {
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: `${provider} account connection is not configured yet.` });
       }
       const sessionHash = requestSessionHash(ctx.req);
@@ -64,7 +65,7 @@ export const socialRouter = router({
         const expiresAt = row?.accessTokenExpiresAt ?? null;
         const expired = Boolean(expiresAt && expiresAt.getTime() <= now);
         return [provider, {
-          configured: configured[provider].configured,
+          configured: ENV.socialLinkingEnabled && configured[provider].configured,
           connected: Boolean(row),
           displayName: row?.displayName ?? null,
           expiresAt,

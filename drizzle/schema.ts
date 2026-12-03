@@ -1,4 +1,5 @@
-import { bigint, boolean, char, double, foreignKey, index, int, mediumtext, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
+import { sql } from "drizzle-orm";
+import { bigint, boolean, char, check, double, foreignKey, index, int, mediumtext, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
 
 /** Core user table backing the existing Manus OAuth flow. */
 export const users = mysqlTable("users", {
@@ -31,6 +32,7 @@ export const profiles = mysqlTable("network_profiles", {
   bio: text("bio"),
   openToWork: boolean("openToWork").notNull().default(false),
   isPublic: boolean("isPublic").notNull().default(true),
+  moderationHidden: boolean("moderationHidden").notNull().default(false),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
@@ -173,8 +175,15 @@ export const challengeVotes = mysqlTable("network_challenge_votes", {
 export const reports = mysqlTable("network_reports", {
   id: int("id").autoincrement().primaryKey(),
   reporterId: int("reporterId").notNull().references(() => users.id),
-  projectId: int("projectId").notNull().references(() => projects.id),
+  projectId: int("projectId").references(() => projects.id),
+  profileUserId: int("profileUserId").references(() => profiles.userId),
+  challengeId: int("challengeId").references(() => challenges.id),
   reason: varchar("reason", { length: 200 }).notNull(),
   details: text("details"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-}, table => [index("network_report_project_idx").on(table.projectId)]);
+}, table => [
+  index("network_report_project_idx").on(table.projectId),
+  index("network_report_profile_idx").on(table.profileUserId),
+  index("network_report_challenge_idx").on(table.challengeId),
+  check("network_report_one_target", sql`(${table.projectId} IS NOT NULL) + (${table.profileUserId} IS NOT NULL) + (${table.challengeId} IS NOT NULL) = 1`),
+]);

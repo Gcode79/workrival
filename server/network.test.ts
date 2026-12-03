@@ -50,7 +50,7 @@ function makeDb() {
       orderBy: () => obj,
       groupBy: () => obj,
       limit: () => obj,
-      for: (strength: string) => { if (table === uploadBudgetLock) { state.locks.push(strength); state.events.push("lock"); } else state.events.push("project-lock"); return obj; },
+      for: (strength: string) => { if (table === uploadBudgetLock) { state.locks.push(strength); state.events.push("lock"); } else if (table === challenges) state.events.push("challenge-lock"); else state.events.push("project-lock"); return obj; },
       then: (resolve: any, reject: any) => Promise.resolve(rows).then(resolve, reject),
     };
     return obj;
@@ -501,7 +501,7 @@ describe("network security and contracts", () => {
     expect(predicate.sql).toContain("`network_projects`.`visibility`");
     expect(predicate.params).toEqual([7, 5, "public"]);
     expect(dialect.sqlToQuery(state.projections[4].count).sql.toLowerCase()).toContain("count(*)");
-    expect(state.events).toEqual(["begin", "lock", "project-lock"]);
+    expect(state.events).toEqual(["begin", "lock", "project-lock", "challenge-lock"]);
     expect(state.inserted).toHaveLength(0);
   });
 
@@ -628,7 +628,7 @@ describe("network security and contracts", () => {
   });
 
   it("allows a signed-in member to report suspected fabricated or misleading work", async () => {
-    state.results.push([{ id: 9 }], [{ id: 1 }], counts());
+    state.results.push([{ id: 1 }], [{ id: 9 }], counts());
     await expect(appRouter.createCaller(context(8)).network.reports.create({ projectId: 9, reason: "Suspected fabricated or misleading work" })).resolves.toEqual({ success: true });
     expect(state.inserted[0]).toMatchObject({ table: reports, values: { reporterId: 8, projectId: 9, reason: "Suspected fabricated or misleading work" } });
   });
@@ -666,7 +666,7 @@ describe("network security and contracts", () => {
     const unique = indexes.find(index => index.config.name === "network_vote_challenge_user_uq");
     expect(unique?.config.unique).toBe(true);
     expect(unique?.config.columns.map((column: any) => column.name)).toEqual(["challengeId", "userId"]);
-    state.results.push([{ id: 3 }], [{ id: 9 }], [{ id: 1 }], counts());
+    state.results.push([{ id: 1 }], [{ id: 3 }], [{ id: 9 }], counts());
     state.insertError = { cause: { code: "ER_DUP_ENTRY", errno: 1062 } };
     await expect(appRouter.createCaller(context()).network.challenges.vote({ challengeId: 3, projectId: 9 })).rejects.toMatchObject({ code: "CONFLICT" });
     expect(state.inserted[0].values).toEqual({ challengeId: 3, projectId: 9, userId: 7 });

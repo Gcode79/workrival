@@ -11,6 +11,7 @@ export const ENV = {
   get forgeApiKey() { return process.env.MANUS_API_KEY ?? ""; },
   get supabaseUrl() { return process.env.SUPABASE_URL ?? ""; },
   get supabaseServiceRoleKey() { return process.env.SUPABASE_SERVICE_ROLE_KEY ?? ""; },
+  get socialLinkingEnabled() { return process.env.SOCIAL_LINKING_ENABLED === "true"; },
   get socialCallbackOrigin() { return process.env.SOCIAL_CALLBACK_ORIGIN ?? ""; },
   get socialTokenEncryptionKey() { return process.env.SOCIAL_TOKEN_ENCRYPTION_KEY ?? ""; },
   get metaGraphApiVersion() { return process.env.META_GRAPH_API_VERSION ?? "v26.0"; },

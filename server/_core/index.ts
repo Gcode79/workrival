@@ -12,6 +12,7 @@ import { registerPrivateMediaRoutes } from "./mediaRoutes";
 import { registerTusRoutes } from "./tusRoutes";
 import { registerSocialOAuthRoutes } from "./socialRoutes";
 import { startPrivateMediaDeletionWorker } from "../privateMediaDeletion";
+import { registerReadinessRoute } from "./readiness";
 import { serveStatic, setupVite } from "./vite";
 
 async function startServer() {
@@ -24,6 +25,7 @@ async function startServer() {
   app.use("/api/oauth/callback", privateNoStore);
   app.use("/api/social/callback", privateNoStore);
   app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
+  registerReadinessRoute(app);
   app.get("/api/platform/config.js", (_req, res) => {
     res.set("Cache-Control", "no-store").type("application/javascript").send(publicPlatformScript());
   });

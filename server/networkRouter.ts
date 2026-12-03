@@ -182,6 +182,17 @@ const clipInput = z.object({
   end: z.number().finite().positive().max(86400),
   caption: z.string().trim().max(500),
 }).strict().refine(clip => clip.end > clip.start, { message: "Clip end must be after start", path: ["end"] });
+const reportFields = {
+  reason: z.string().trim().min(1).max(200),
+  details: z.string().trim().max(2000).nullable().optional(),
+};
+
+const reportInput = z.union([
+  z.object({ projectId: id, ...reportFields }).strict(),
+  z.object({ profileUserId: id, ...reportFields }).strict(),
+  z.object({ challengeId: id, ...reportFields }).strict(),
+]);
+
 const publishInput = z.object({
   expectedUserId: id,
   idempotencyKey: z.string().regex(/^[0-9a-f]{32}$/),
@@ -228,7 +239,7 @@ async function readProjects(input: { limit: number; cursor?: number; userId?: nu
     authorName: profiles.displayName,
     authenticityAttestedAt: projects.authenticityAttestedAt,
   }).from(projects)
-    .leftJoin(profiles, and(eq(profiles.userId, projects.userId), eq(profiles.isPublic, true)))
+    .leftJoin(profiles, and(eq(profiles.userId, projects.userId), eq(profiles.isPublic, true), eq(profiles.moderationHidden, false)))
     .where(and(...clauses)).orderBy(desc(projects.id)).limit(input.limit + 1);
   const hasMore = rows.length > input.limit;
   const page = rows.slice(0, input.limit);
@@ -268,7 +279,7 @@ export const networkRouter = router({
     get: publicProcedure.input(z.object({ userId: id }).strict()).query(async ({ input }) => {
       const db = await requireDb();
       return (await db.select({ userId: profiles.userId, displayName: profiles.displayName, profession: profiles.profession, location: profiles.location, bio: profiles.bio, openToWork: profiles.openToWork, createdAt: profiles.createdAt, updatedAt: profiles.updatedAt })
-        .from(profiles).where(and(eq(profiles.userId, input.userId), eq(profiles.isPublic, true))).limit(1))[0] ?? null;
+        .from(profiles).where(and(eq(profiles.userId, input.userId), eq(profiles.isPublic, true), eq(profiles.moderationHidden, false))).limit(1))[0] ?? null;
     }),
     uploadResume: protectedProcedure.input(z.object({ expectedUserId: id, filename: filename.refine(value => /\.pdf$/i.test(value), "Résumé must be a PDF"), base64: z.string().max(maxBase64Length(RESUME_LIMIT)) }).strict()).mutation(async ({ ctx, input }) => {
       privateResponse(ctx.res);
@@ -379,7 +390,7 @@ export const networkRouter = router({
           return previous.visibility === "hidden" ? { id: previous.id, hidden: true as const } : { id: previous.id };
         }
         if (input.challengeId != null) {
-          const [challenge] = await tx.select({ id: challenges.id }).from(challenges).where(and(eq(challenges.id, input.challengeId), eq(challenges.visibility, "public"))).limit(1);
+          const [challenge] = await tx.select({ id: challenges.id }).from(challenges).where(and(eq(challenges.id, input.challengeId), eq(challenges.visibility, "public"))).for("update").limit(1);
           if (!challenge) throw new TRPCError({ code: "NOT_FOUND", message: "Challenge not found" });
         }
         const owned = await tx.select({ key: uploads.storageKey }).from(uploads).where(and(eq(uploads.userId, ctx.user.id), inArray(uploads.storageKey, candidates.map(candidate => candidate.storageKey)), eq(uploads.status, "completed"), inArray(uploads.mimeType, mediaTypes)));
@@ -472,6 +483,15 @@ export const networkRouter = router({
       const items = rows.slice(0, input.limit);
       return { items, nextCursor: rows.length > input.limit ? items[items.length - 1]!.id : null };
     }),
+    get: publicProcedure.input(z.object({ id }).strict()).query(async ({ input }) => {
+      const db = await requireDb();
+      const [challenge] = await db.select({
+        id: challenges.id, creatorId: challenges.creatorId, title: challenges.title,
+        profession: challenges.profession, description: challenges.description,
+        isExample: challenges.isExample, createdAt: challenges.createdAt,
+      }).from(challenges).where(and(eq(challenges.id, input.id), eq(challenges.visibility, "public"))).limit(1);
+      return challenge ?? null;
+    }),
     create: protectedProcedure.input(z.union([
       z.object({ exampleId: z.union([z.literal(1), z.literal(2)]) }).strict(),
       z.object({ title: z.string().trim().min(1).max(160), profession: z.string().trim().min(1).max(100), description: z.string().trim().min(1).max(3000) }).strict(),
@@ -502,12 +522,15 @@ export const networkRouter = router({
       return { items: page.items.map(item => ({ ...item, voteCount: countByProject.get(item.id) ?? 0 })), nextCursor: page.nextCursor };
     }),
     vote: protectedProcedure.input(z.object({ challengeId: id, projectId: id }).strict()).mutation(async ({ ctx, input }) => {
-      await requireChallenge(input.challengeId);
       const db = await requireDb();
-      const [entry] = await db.select({ id: projects.id }).from(projects).where(and(eq(projects.id, input.projectId), eq(projects.challengeId, input.challengeId), eq(projects.visibility, "public"))).limit(1);
-      if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Public challenge entry not found" });
       try {
         await quotaTransaction(db, async tx => {
+          const [challenge] = await tx.select({ id: challenges.id }).from(challenges)
+            .where(and(eq(challenges.id, input.challengeId), eq(challenges.visibility, "public"))).for("update").limit(1);
+          if (!challenge) throw new TRPCError({ code: "NOT_FOUND", message: "Challenge not found" });
+          const [entry] = await tx.select({ id: projects.id }).from(projects)
+            .where(and(eq(projects.id, input.projectId), eq(projects.challengeId, input.challengeId), eq(projects.visibility, "public"))).limit(1);
+          if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Public challenge entry not found" });
           checkCount(await countRows(tx, challengeVotes, challengeVotes.userId, ctx.user.id), QUOTAS.votes, "vote");
           try {
             await tx.insert(challengeVotes).values({ challengeId: input.challengeId, projectId: input.projectId, userId: ctx.user.id });
@@ -524,13 +547,27 @@ export const networkRouter = router({
     }),
   }),
   reports: router({
-    create: protectedProcedure.input(z.object({ projectId: id, reason: z.string().trim().min(1).max(200), details: z.string().trim().max(2000).nullable().optional() }).strict()).mutation(async ({ ctx, input }) => {
+    create: protectedProcedure.input(reportInput).mutation(async ({ ctx, input }) => {
+      privateResponse(ctx.res);
       const db = await requireDb();
-      const [project] = await db.select({ id: projects.id }).from(projects).where(and(eq(projects.id, input.projectId), eq(projects.visibility, "public"))).limit(1);
-      if (!project) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+      const { reason, details, ...target } = input;
       await quotaTransaction(db, async tx => {
+        if ("projectId" in target) {
+          const [project] = await tx.select({ id: projects.id }).from(projects)
+            .where(and(eq(projects.id, target.projectId), eq(projects.visibility, "public"))).for("update").limit(1);
+          if (!project) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+        } else if ("profileUserId" in target) {
+          const [profile] = await tx.select({ id: profiles.userId }).from(profiles).where(and(
+            eq(profiles.userId, target.profileUserId), eq(profiles.isPublic, true), eq(profiles.moderationHidden, false),
+          )).for("update").limit(1);
+          if (!profile) throw new TRPCError({ code: "NOT_FOUND", message: "Public profile not found" });
+        } else {
+          const [challenge] = await tx.select({ id: challenges.id }).from(challenges)
+            .where(and(eq(challenges.id, target.challengeId), eq(challenges.visibility, "public"))).for("update").limit(1);
+          if (!challenge) throw new TRPCError({ code: "NOT_FOUND", message: "Challenge not found" });
+        }
         checkCount(await countRows(tx, reports, reports.reporterId, ctx.user.id), QUOTAS.reports, "report");
-        await tx.insert(reports).values({ reporterId: ctx.user.id, projectId: input.projectId, reason: input.reason, details: input.details || null });
+        await tx.insert(reports).values({ ...target, reporterId: ctx.user.id, reason, details: details || null });
       });
       return { success: true as const };
     }),
