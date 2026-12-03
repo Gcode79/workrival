@@ -181,7 +181,9 @@ export const reports = mysqlTable("network_reports", {
   reason: varchar("reason", { length: 200 }).notNull(),
   details: text("details"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
+  archivedAt: timestamp("archivedAt"),
 }, table => [
+  index("network_report_archive_idx").on(table.archivedAt, table.id),
   index("network_report_project_idx").on(table.projectId),
   index("network_report_profile_idx").on(table.profileUserId),
   index("network_report_challenge_idx").on(table.challengeId),

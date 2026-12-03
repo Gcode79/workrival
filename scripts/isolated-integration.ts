@@ -71,7 +71,7 @@ async function migrationSnapshot() {
   const names = (await readdir(dir)).filter(name => /^\d{4}_.+\.sql$/.test(name)).sort();
   const expected = parsed.entries.map(e => `${e.tag}.sql`);
   assert.deepEqual(names, expected, "Migration files and journal must agree");
-  check(["0000", "0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010"].every((prefix, i) => names[i]?.startsWith(prefix + "_")), "migrations 0000–0010 are present in journal order");
+  check(["0000", "0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011"].every((prefix, i) => names[i]?.startsWith(prefix + "_")), "migrations 0000–0011 are present in journal order");
   const contents = await Promise.all(names.map(name => readFile(join(dir, name), "utf8")));
   const digest = createHash("sha256").update(journal + contents.join("\n")).digest("hex");
   return { names, contents, digest };
@@ -284,6 +284,34 @@ async function main() {
   check(await N.challenges.get({ id: flaggedChallenge.id }) === null && !(await N.challenges.list()).items.some((item: any) => item.id === flaggedChallenge.id), "hidden challenge is absent from public detail and listings");
   await rejection(() => N.challenges.entries({ challengeId: flaggedChallenge.id }), "NOT_FOUND", "hidden challenge entries are inaccessible through the challenge route");
   await rejection(() => C.challenges.vote({ challengeId: flaggedChallenge.id, projectId: ap.id }), "NOT_FOUND", "voting on a hidden challenge is rejected");
+
+  phase = "report archiving and capacity";
+  await rejection(() => nonAdmin.archive({ reportId: report.id }), "FORBIDDEN", "non-admin cannot archive a report");
+  check((await ADM.archive({ reportId: report.id })).success, "admin can archive a story report");
+  check(!(await ADM.list()).items.some((item: any) => item.id === report.id) &&
+    (await ADM.list({ archived: true })).items.some((item: any) => item.id === report.id && item.details === "Synthetic detail"),
+    "archived report leaves the open queue and retains its evidence");
+  await rejection(() => ADM.archive({ reportId: report.id }), "NOT_FOUND", "repeat archive leaves the record untouched");
+
+  for (let index = 0; index < 18; index++) {
+    await C.reports.create({ projectId: standalone.id, reason: "Synthetic capacity report" });
+  }
+  await rejection(() => C.reports.create({ projectId: standalone.id, reason: "Above member capacity" }), "TOO_MANY_REQUESTS", "open reports still enforce the member cap");
+  check((await ADM.archive({ reportId: challengeReport.id })).success &&
+    (await ADM.listContent({ archived: true })).items.some((item: any) => item.id === challengeReport.id),
+    "admin can archive and find a challenge report");
+  check((await C.reports.create({ projectId: standalone.id, reason: "Capacity freed by archive" })).success,
+    "archiving frees a member report slot");
+
+  const [[openReports]] = await connection.query<any[]>("SELECT COUNT(*) AS count FROM network_reports WHERE archivedAt IS NULL");
+  for (let count = Number(openReports.count); count < 200; count++) {
+    await connection.execute("INSERT INTO network_reports (reporterId, projectId, reason) VALUES (?, ?, ?)", [alice.id, standalone.id, "Synthetic global capacity report"]);
+  }
+  await rejection(() => B.reports.create({ projectId: standalone.id, reason: "Above shared capacity" }), "TOO_MANY_REQUESTS", "open reports still enforce the shared cap");
+  await ADM.archive({ reportId: profileReport.id });
+  check((await B.reports.create({ projectId: standalone.id, reason: "Capacity freed for another member" })).success,
+    "archiving frees a shared report slot");
+  await rejection(() => ADM.hideReportedProject({ reportId: report.id }), "NOT_FOUND", "archived report cannot authorize a new hide");
 
   phase = "simultaneous votes";
   const voteRace = await Promise.allSettled([Q.challenges.vote({ challengeId: duplicateChallenge.id, projectId: duplicate1.id }), Q.challenges.vote({ challengeId: duplicateChallenge.id, projectId: duplicate2?.id ?? duplicate1.id })]);

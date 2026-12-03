@@ -31,16 +31,20 @@ pnpm preflight:deploy            # type check, tests, mocked export, and build
 
 ## Release verification
 
-GitHub Actions passed the deployment preflight with 211 automated tests, six mocked export checks, and a production build. The isolated suite documented in [QUALITY.md](QUALITY.md) passed 76 checks. A separate disposable MySQL upgrade test applied migrations 0006 through 0010 to a schema at 0005. It preserved an existing profile, story report and quota lock, accepted profile and challenge reports, and rejected a report with two targets.
+GitHub Actions builds and boots the production image with disposable MySQL. It checks readiness, the home page and the disabled upload route.
+
+Migration `0011_report_archiving` adds an archive for reviewed reports. Admins can archive open reports from the Reports panel and view them under Archived. Archiving preserves the report and leaves content visibility as set by moderation. The 200 shared and 20 per-account report limits count only open reports.
+
+GitHub Actions passed the deployment preflight with 212 automated tests, six mocked export checks, and a production build. The isolated suite documented in [QUALITY.md](QUALITY.md) passed 86 checks. A separate disposable MySQL upgrade test applied migrations 0006 through 0010 to a schema at 0005. It preserved an existing profile, story report and quota lock, accepted profile and challenge reports, and rejected a report with two targets.
 
 An HTTP check of the built server confirmed that a member can report a public challenge and only an admin can hide it. The public challenge page returned 404 after hiding. Uploads returned 503 and all social providers showed linking disabled.
 
 ### Staging checks before routing traffic
 
-1. Back up and verify the target database. Review and apply the migrations it is missing. For a target at `0005`, that is `0006` through `0010`. Use `GET /api/health` for process liveness and `GET /api/ready` for traffic routing. The readiness probe checks the expected schema and quota-lock record. It returned 200 on the migrated test database and 503 on an empty schema.
+1. Back up and verify the target database. Review and apply the migrations it is missing. For a target at `0005`, that is `0006` through `0011`. Use `GET /api/health` for process liveness and `GET /api/ready` for traffic routing. The readiness probe checks the expected schema and quota-lock record. It returned 200 on the migrated test database and 503 on an empty schema.
 2. Verify real sign-in, public challenge pages and admin moderation on the staging deployment. Confirm the upload routes stay blocked and leave `SOCIAL_LINKING_ENABLED` unset. Before enabling social linking, verify registered callbacks, token encryption, permissions, account authorization and revocation in staging. Existing connections can still be disconnected while linking is off.
 3. Before enabling video, use a real phone and an isolated staging app with a private bucket. Sign in as a creator and upload and publish a synthetic clip through the app. Check playback with the permitted and denied accounts. Delete the clip and verify playback access is revoked and the stored object is removed.
 
-The managed schema, deployed sign-in and integrations, and the real-phone media flow still need verification. Build and start the production image on the target runner. The independent Docker build could not finish within the test workspace’s disk limit.
+The managed schema, deployed sign-in and integrations, and the real-phone media flow still need verification. Repeat the production image startup check on the target runner.
 
 Project structure: `client/` contains the React application and UI assets; `server/` contains Express, authentication, storage, public SEO responses and tRPC routes; `drizzle/` contains the schema and migrations. See `QUALITY.md` for evidence and open risks, `brand-spec.md` for the visual system, `design-psychology.md` for behavioral rationale and research limits, `authenticity-research.md` for video verification limits, `asset-credits.md` for the example imagery, `domain-research.md` for time-sensitive domain observations, and `social-integrations.md` for platform access constraints.

@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, ne, sql, isNull, type SQL } from "drizzle-orm";
 import type { AnyMySqlColumn, MySqlTable } from "drizzle-orm/mysql-core";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -102,11 +102,12 @@ function validateCounts(counts: Counts | undefined): asserts counts is Counts {
     throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Capacity checks unavailable" });
   }
 }
-async function countRows(tx: QuotaTx, table: MySqlTable, owner: AnyMySqlColumn, userId: number): Promise<Counts> {
-  const [counts] = await tx.select({
+async function countRows(tx: QuotaTx, table: MySqlTable, owner: AnyMySqlColumn, userId: number, condition?: SQL): Promise<Counts> {
+  const query = tx.select({
     total: sql<number>`count(*)`.mapWith(Number),
     account: sql<number>`coalesce(sum(case when ${owner} = ${userId} then 1 else 0 end), 0)`.mapWith(Number),
   }).from(table);
+  const [counts] = await (condition ? query.where(condition) : query);
   validateCounts(counts);
   return counts;
 }
@@ -566,7 +567,7 @@ export const networkRouter = router({
             .where(and(eq(challenges.id, target.challengeId), eq(challenges.visibility, "public"))).for("update").limit(1);
           if (!challenge) throw new TRPCError({ code: "NOT_FOUND", message: "Challenge not found" });
         }
-        checkCount(await countRows(tx, reports, reports.reporterId, ctx.user.id), QUOTAS.reports, "report");
+        checkCount(await countRows(tx, reports, reports.reporterId, ctx.user.id, isNull(reports.archivedAt)), QUOTAS.reports, "report");
         await tx.insert(reports).values({ ...target, reporterId: ctx.user.id, reason, details: details || null });
       });
       return { success: true as const };

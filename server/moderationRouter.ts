@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, exists, isNotNull, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { challenges, profiles, projects, reports } from "../drizzle/schema";
 import { getDb } from "./db";
@@ -26,6 +26,7 @@ export const moderationRouter = router({
     limit: z.number().int().min(1).max(50).default(20),
     cursor: id.optional(),
     direction: z.literal("forward").optional(),
+    archived: z.boolean().optional(),
   }).strict().default({ limit: 20 })).query(async ({ ctx, input }) => {
     ctx.res.setHeader("Cache-Control", "private, no-store");
     const db = await requireDb();
@@ -41,7 +42,10 @@ export const moderationRouter = router({
       createdAt: reports.createdAt,
     }).from(reports)
       .innerJoin(projects, eq(reports.projectId, projects.id))
-      .where(input.cursor ? lt(reports.id, input.cursor) : undefined)
+      .where(and(
+        input.archived ? isNotNull(reports.archivedAt) : isNull(reports.archivedAt),
+        input.cursor ? lt(reports.id, input.cursor) : undefined,
+      ))
       .orderBy(desc(reports.id))
       .limit(input.limit + 1);
     const items = rows.slice(0, input.limit);
@@ -52,6 +56,7 @@ export const moderationRouter = router({
     limit: z.number().int().min(1).max(50).default(20),
     cursor: id.optional(),
     direction: z.literal("forward").optional(),
+    archived: z.boolean().optional(),
   }).strict().default({ limit: 20 })).query(async ({ ctx, input }) => {
     ctx.res.setHeader("Cache-Control", "private, no-store");
     const db = await requireDb();
@@ -74,6 +79,7 @@ export const moderationRouter = router({
       .leftJoin(challenges, eq(reports.challengeId, challenges.id))
       .where(and(
         or(isNotNull(reports.profileUserId), isNotNull(reports.challengeId)),
+        input.archived ? isNotNull(reports.archivedAt) : isNull(reports.archivedAt),
         input.cursor ? lt(reports.id, input.cursor) : undefined,
       ))
       .orderBy(desc(reports.id))
@@ -101,17 +107,28 @@ export const moderationRouter = router({
     return { items, nextCursor: rows.length > input.limit ? items[items.length - 1]!.id : null };
   }),
 
+  archive: adminProcedure.input(z.object({ reportId: id }).strict()).mutation(async ({ ctx, input }) => {
+    ctx.res.setHeader("Cache-Control", "private, no-store");
+    const db = await requireDb();
+    const [result] = await db.update(reports).set({ archivedAt: sql`CURRENT_TIMESTAMP` })
+      .where(and(eq(reports.id, input.reportId), isNull(reports.archivedAt)));
+    if (result.affectedRows !== 1) {
+      throw new TRPCError({ code: "NOT_FOUND", message: "Report is missing or already archived" });
+    }
+    return { success: true as const };
+  }),
+
   hideReportedContent: adminProcedure.input(z.object({ reportId: id, type: z.enum(["profile", "challenge"]) }).strict()).mutation(async ({ ctx, input }) => {
     ctx.res.setHeader("Cache-Control", "private, no-store");
     const db = await requireDb();
     const [result] = input.type === "profile"
       ? await db.update(profiles).set({ moderationHidden: true }).where(and(
         eq(profiles.moderationHidden, false),
-        exists(sql`(select 1 from ${reports} where ${reports.id} = ${input.reportId} and ${reports.profileUserId} = ${profiles.userId})`),
+        exists(sql`(select 1 from ${reports} where ${reports.id} = ${input.reportId} and ${reports.archivedAt} is null and ${reports.profileUserId} = ${profiles.userId})`),
       ))
       : await db.update(challenges).set({ visibility: "hidden" }).where(and(
         eq(challenges.visibility, "public"),
-        exists(sql`(select 1 from ${reports} where ${reports.id} = ${input.reportId} and ${reports.challengeId} = ${challenges.id})`),
+        exists(sql`(select 1 from ${reports} where ${reports.id} = ${input.reportId} and ${reports.archivedAt} is null and ${reports.challengeId} = ${challenges.id})`),
       ));
     if (result.affectedRows !== 1) throw new TRPCError({ code: "NOT_FOUND", message: "Report not found or content is already hidden" });
     return { success: true as const };
@@ -124,7 +141,7 @@ export const moderationRouter = router({
     // cannot hide an unrelated or unreported project. It never touches media.
     const [result] = await db.update(projects).set({ visibility: "hidden" }).where(and(
       eq(projects.visibility, "public"),
-      exists(sql`(select 1 from ${reports} where ${reports.id} = ${input.reportId} and ${reports.projectId} = ${projects.id})`),
+      exists(sql`(select 1 from ${reports} where ${reports.id} = ${input.reportId} and ${reports.archivedAt} is null and ${reports.projectId} = ${projects.id})`),
     ));
     if (result.affectedRows !== 1) {
       throw new TRPCError({ code: "NOT_FOUND", message: "Report not found or project is already hidden" });
