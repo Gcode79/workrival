@@ -71,7 +71,7 @@ async function migrationSnapshot() {
   const names = (await readdir(dir)).filter(name => /^\d{4}_.+\.sql$/.test(name)).sort();
   const expected = parsed.entries.map(e => `${e.tag}.sql`);
   assert.deepEqual(names, expected, "Migration files and journal must agree");
-  check(["0000", "0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009"].every((prefix, i) => names[i]?.startsWith(prefix + "_")), "migrations 0000–0009 are present in journal order");
+  check(["0000", "0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011"].every((prefix, i) => names[i]?.startsWith(prefix + "_")), "migrations 0000–0011 are present in journal order");
   const contents = await Promise.all(names.map(name => readFile(join(dir, name), "utf8")));
   const digest = createHash("sha256").update(journal + contents.join("\n")).digest("hex");
   return { names, contents, digest };
@@ -262,6 +262,56 @@ async function main() {
   finding(JSON.stringify(afterHide) === JSON.stringify({ publicStories: 3, publicChallengeEntries: 1, communityChoiceVotes: 1 }), "dashboard excludes hidden story and its votes after admin hide");
   check((await N.projects.get({ id: standalone.id })).id === standalone.id, "unreported project remains public");
   await rejection(() => ADM.hideReportedProject({ reportId: report.id }), "NOT_FOUND", "repeat hide rejected");
+
+  phase = "profile and challenge moderation";
+  const flaggedChallenge = await B.challenges.create({ title: "Flagged challenge", profession: "Painting", description: "Synthetic challenge text" });
+  await rejection(() => N.reports.create({ challengeId: flaggedChallenge.id, reason: "Synthetic" }), "UNAUTHORIZED", "anonymous member cannot report a challenge");
+  await rejection(() => C.reports.create({ profileUserId: alice.id, reason: "Synthetic" }), "NOT_FOUND", "a private profile cannot be reported");
+  await C.reports.create({ profileUserId: bob.id, reason: "Synthetic profile report" });
+  await C.reports.create({ challengeId: flaggedChallenge.id, reason: "Synthetic challenge report" });
+  await rejection(() => nonAdmin.listContent(), "FORBIDDEN", "non-admin cannot list profile or challenge reports");
+  const contentReports = (await ADM.listContent()).items;
+  const profileReport = contentReports.find((item: any) => item.target.type === "profile" && item.target.id === bob.id);
+  const challengeReport = contentReports.find((item: any) => item.target.type === "challenge" && item.target.id === flaggedChallenge.id);
+  check(profileReport?.target.visible && challengeReport?.target.description === "Synthetic challenge text" && !("reporterId" in profileReport), "admin sees reported public text and no reporter identity");
+  await rejection(() => nonAdmin.hideReportedContent({ reportId: profileReport.id, type: "profile" }), "FORBIDDEN", "non-admin cannot hide a profile");
+  await rejection(() => ADM.hideReportedContent({ reportId: profileReport.id, type: "challenge" }), "NOT_FOUND", "a profile report cannot hide a challenge");
+  check((await ADM.hideReportedContent({ reportId: profileReport.id, type: "profile" })).success, "admin can hide a reported profile");
+  await B.profile.upsert({ displayName: "Edited Bob", profession: "Painting", isPublic: true });
+  check(await N.profile.get({ userId: bob.id }) === null && (await B.profile.me()).moderationHidden, "owner edits and public setting cannot reverse a moderator hide");
+  check((await N.projects.list({ userId: bob.id })).items.every((item: any) => item.author.displayName === "Member"), "hidden profile name is removed from public attribution");
+  check((await ADM.hideReportedContent({ reportId: challengeReport.id, type: "challenge" })).success, "admin can hide a reported challenge");
+  check(await N.challenges.get({ id: flaggedChallenge.id }) === null && !(await N.challenges.list()).items.some((item: any) => item.id === flaggedChallenge.id), "hidden challenge is absent from public detail and listings");
+  await rejection(() => N.challenges.entries({ challengeId: flaggedChallenge.id }), "NOT_FOUND", "hidden challenge entries are inaccessible through the challenge route");
+  await rejection(() => C.challenges.vote({ challengeId: flaggedChallenge.id, projectId: ap.id }), "NOT_FOUND", "voting on a hidden challenge is rejected");
+
+  phase = "report archiving and capacity";
+  await rejection(() => nonAdmin.archive({ reportId: report.id }), "FORBIDDEN", "non-admin cannot archive a report");
+  check((await ADM.archive({ reportId: report.id })).success, "admin can archive a story report");
+  check(!(await ADM.list()).items.some((item: any) => item.id === report.id) &&
+    (await ADM.list({ archived: true })).items.some((item: any) => item.id === report.id && item.details === "Synthetic detail"),
+    "archived report leaves the open queue and retains its evidence");
+  await rejection(() => ADM.archive({ reportId: report.id }), "NOT_FOUND", "repeat archive leaves the record untouched");
+
+  for (let index = 0; index < 18; index++) {
+    await C.reports.create({ projectId: standalone.id, reason: "Synthetic capacity report" });
+  }
+  await rejection(() => C.reports.create({ projectId: standalone.id, reason: "Above member capacity" }), "TOO_MANY_REQUESTS", "open reports still enforce the member cap");
+  check((await ADM.archive({ reportId: challengeReport.id })).success &&
+    (await ADM.listContent({ archived: true })).items.some((item: any) => item.id === challengeReport.id),
+    "admin can archive and find a challenge report");
+  check((await C.reports.create({ projectId: standalone.id, reason: "Capacity freed by archive" })).success,
+    "archiving frees a member report slot");
+
+  const [[openReports]] = await connection.query<any[]>("SELECT COUNT(*) AS count FROM network_reports WHERE archivedAt IS NULL");
+  for (let count = Number(openReports.count); count < 200; count++) {
+    await connection.execute("INSERT INTO network_reports (reporterId, projectId, reason) VALUES (?, ?, ?)", [alice.id, standalone.id, "Synthetic global capacity report"]);
+  }
+  await rejection(() => B.reports.create({ projectId: standalone.id, reason: "Above shared capacity" }), "TOO_MANY_REQUESTS", "open reports still enforce the shared cap");
+  await ADM.archive({ reportId: profileReport.id });
+  check((await B.reports.create({ projectId: standalone.id, reason: "Capacity freed for another member" })).success,
+    "archiving frees a shared report slot");
+  await rejection(() => ADM.hideReportedProject({ reportId: report.id }), "NOT_FOUND", "archived report cannot authorize a new hide");
 
   phase = "simultaneous votes";
   const voteRace = await Promise.allSettled([Q.challenges.vote({ challengeId: duplicateChallenge.id, projectId: duplicate1.id }), Q.challenges.vote({ challengeId: duplicateChallenge.id, projectId: duplicate2?.id ?? duplicate1.id })]);

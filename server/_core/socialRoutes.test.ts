@@ -1,5 +1,5 @@
 import type { Express, Request, RequestHandler, Response } from "express";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   parseProvider: vi.fn(),
@@ -51,6 +51,7 @@ async function invoke(query: Record<string, string>) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("SOCIAL_LINKING_ENABLED", "true");
   mocks.parseProvider.mockImplementation((value: string) => value === "instagram" ? "instagram" : null);
   mocks.callbackUrl.mockReturnValue("https://workrival.example/api/social/callback/instagram");
   mocks.consume.mockResolvedValue({ userId: 7, sessionHash });
@@ -66,7 +67,17 @@ beforeEach(() => {
   setup();
 });
 
+afterEach(() => vi.unstubAllEnvs());
+
 describe("provider OAuth callback", () => {
+  it("keeps linking off by default even with configured provider credentials", async () => {
+    vi.stubEnv("SOCIAL_LINKING_ENABLED", undefined);
+    const response = await invoke({ state, code: "one-time-code" });
+    expect(response.redirect).toHaveBeenCalledWith(302, "/?social=error&provider=instagram");
+    expect(mocks.consume).not.toHaveBeenCalled();
+    expect(mocks.exchange).not.toHaveBeenCalled();
+  });
+
   it.each([null, "c".repeat(64)])("refuses a missing or mismatched initiating session", async callbackSession => {
     mocks.requestSessionHash.mockReturnValue(callbackSession);
     const response = await invoke({ state, code: "one-time-code" });

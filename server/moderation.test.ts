@@ -28,9 +28,11 @@ function fakeDb() {
         then(resolve: any, reject: any) {
           state.queries.push(q);
           return Promise.resolve().then(() => {
-            const cursor = q.condition ? dialect.sqlToQuery(q.condition).params[0] as number : undefined;
+            const query = dialect.sqlToQuery(q.condition);
+            const cursor = query.params[0] as number | undefined;
+            const archived = query.sql.includes("is not null");
             const rows = state.reportRows
-              .filter(row => cursor === undefined || row.id < cursor)
+              .filter(row => Boolean(row.archivedAt) === archived && (cursor === undefined || row.id < cursor))
               .sort((a, b) => b.id - a.id)
               .flatMap(row => {
                 const project = state.projectRows.find(project => project.id === row.projectId);
@@ -50,7 +52,12 @@ function fakeDb() {
         state.updates.push({ table, values, condition, query });
         // This fake only models the targeted update; SQL structure is asserted below.
         const reportId = query.params.find(value => typeof value === "number");
-        const report = state.reportRows.find(row => row.id === reportId);
+        const report = state.reportRows.find(row => row.id === reportId && !row.archivedAt);
+        if (table === reports) {
+          if (!report) return [{ affectedRows: 0 }];
+          report.archivedAt = date;
+          return [{ affectedRows: 1 }];
+        }
         const project = report && state.projectRows.find(row => row.id === report.projectId && row.visibility === "public");
         if (!project) return [{ affectedRows: 0 }];
         Object.assign(project, values);
@@ -91,6 +98,7 @@ describe("internal report moderation", () => {
     const caller = appRouter.createCaller(context(role));
     await expect(caller.moderation.ownerAccess()).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(caller.moderation.list()).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(caller.moderation.archive({ reportId: 10 })).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(caller.moderation.hideReportedProject({ reportId: 10 })).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(state.dbCalls).toBe(0);
     expect(state.updates).toHaveLength(0);
@@ -107,6 +115,18 @@ describe("internal report moderation", () => {
     expect(await caller.moderation.ownerAccess()).toBe(true);
     expect(ctx.res.setHeader).toHaveBeenCalledWith("Cache-Control", "private, no-store");
     expect(state.dbCalls).toBe(0);
+  });
+
+  it("archives a report without changing the project and excludes it from the open queue", async () => {
+    const caller = appRouter.createCaller(context("admin"));
+    await expect(caller.moderation.archive({ reportId: 10 })).resolves.toEqual({ success: true });
+    expect(state.updates[0].table).toBe(reports);
+    expect(state.updates[0].query.sql).toContain("archivedAt");
+    await expect(caller.moderation.archive({ reportId: 10 })).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect((await caller.moderation.list()).items.map(item => item.id)).toEqual([9, 8]);
+    expect((await caller.moderation.list({ archived: true })).items).toEqual([
+      { id: 10, projectId: 101, projectTitle: "A project", visibility: "public", reason: "Concern", details: "Details supplied by member", createdAt: date },
+    ]);
   });
 
   it("paginates real joined reports newest-first with only the required fields and no-store", async () => {
